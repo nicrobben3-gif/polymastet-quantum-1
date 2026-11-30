@@ -403,11 +403,11 @@ export default function App() {
             PQ
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="font-semibold tracking-tight text-white text-sm">PolyMaster Quantum</h1>
               <span className="text-xs text-[#64748b]">v3.4.2 · Unified Engine</span>
             </div>
-            <div className="text-[11px] text-[#94a3b8] flex items-center gap-2">
+            <div className="text-[11px] text-[#94a3b8] flex flex-wrap items-center gap-2">
               <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
               <span>10 Synthesized Bots</span>
               <span className="text-[#334155]">/</span>
@@ -419,7 +419,7 @@ export default function App() {
         </div>
 
         {/* Status Indicators & Master Controls */}
-        <div className="flex items-center gap-3">
+        <div className="flex w-full flex-wrap items-center justify-end gap-2 xl:flex-1">
           {/* Hands-Free Autopilot Status & Quick Open */}
           <button
             onClick={() => setActiveTab('autopilot')}
