@@ -234,6 +234,7 @@ export default function App() {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
   const [isReportModalOpen, setIsReportModalOpen] = useState<boolean>(false);
   const [isHeaderControlsOpen, setIsHeaderControlsOpen] = useState<boolean>(false);
+  const [isHeaderToolsOpen, setIsHeaderToolsOpen] = useState<boolean>(false);
 
   // Strategy Catalog Bulk Actions & Filtering State
   const [stratCategoryFilter, setStratCategoryFilter] = useState<string>('ALL');
@@ -466,17 +467,6 @@ export default function App() {
             <span className="text-white font-bold hidden sm:inline">{formatHeaderEquity(portfolioState.equityUsd)}</span>
           </button>
 
-          {/* Quadruple Safety Audit Button */}
-          <button
-            onClick={() => setIsSafetyModalOpen(true)}
-            className="hidden 2xl:flex items-center gap-1.5 text-xs font-mono px-2.5 py-1 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
-            title="Open Institutional Quadruple Safety Checklist & Audit"
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>QUADRUPLE SAFETY:</span>
-            <span className="text-emerald-400 font-bold">ACTIVE</span>
-          </button>
-
           {/* Mode Switcher Button */}
           <button
             onClick={() => {
@@ -498,14 +488,6 @@ export default function App() {
               ({botStatus.mode === 'LIVE' ? '$0 Start' : '$100k Sandbox'})
             </span>
           </button>
-
-          {/* Engine State Indicator */}
-          <div className="hidden 2xl:flex items-center text-xs font-mono px-2.5 py-1 bg-[#131924] border border-[#232d3f] rounded">
-            <span className="text-[#64748b] mr-1.5">ENGINE:</span>
-            <span className={botStatus.state === 'RUNNING' ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
-              {botStatus.state}
-            </span>
-          </div>
 
           {/* Bot Start / Stop Button */}
           {botStatus.state === 'RUNNING' ? (
@@ -547,35 +529,71 @@ export default function App() {
             <span>{riskConfig.killSwitchActive ? 'KS ENGAGED' : 'Kill Switch'}</span>
           </button>
 
-          {/* Network Latency Badge */}
-          <div className="hidden 2xl:block">
-            <NetworkStatusBadge />
+          {/* Secondary status indicators and tools. Inline from 2xl they would push the cluster onto a second line, so they sit in one menu instead. */}
+          <div className="relative hidden 2xl:block">
+            <button
+              onClick={() => setIsHeaderToolsOpen((open) => !open)}
+              aria-expanded={isHeaderToolsOpen}
+              aria-controls="header-tools-menu"
+              className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+              title="Open safety, engine, network, audio and export tools"
+            >
+              <Sliders className="w-3.5 h-3.5 text-indigo-400" />
+              <span className="text-[11px] font-bold">Tools</span>
+            </button>
+
+            {isHeaderToolsOpen && (
+              <div
+                id="header-tools-menu"
+                onClick={(e) => {
+                  if ((e.target as HTMLElement).closest('button')) setIsHeaderToolsOpen(false);
+                }}
+                className="absolute right-0 top-full mt-2 z-50 flex w-64 flex-col gap-1.5 rounded-lg border border-[#1b2230] bg-[#0c0f17] p-2 shadow-xl"
+              >
+                <button
+                  onClick={() => setIsSafetyModalOpen(true)}
+                  className="flex w-full items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
+                  title="Open Institutional Quadruple Safety Checklist & Audit"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>QUADRUPLE SAFETY:</span>
+                  <span className="text-emerald-400 font-bold">ACTIVE</span>
+                </button>
+
+                <div className="flex w-full items-center text-xs font-mono px-2.5 py-1.5 bg-[#131924] border border-[#232d3f] rounded">
+                  <span className="text-[#64748b] mr-1.5">ENGINE:</span>
+                  <span className={botStatus.state === 'RUNNING' ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+                    {botStatus.state}
+                  </span>
+                </div>
+
+                <div className="flex w-full [&>*]:w-full">
+                  <NetworkStatusBadge />
+                </div>
+                <div className="flex w-full [&>*]:w-full">
+                  <AudioMuteButton />
+                </div>
+
+                <button
+                  onClick={() => setIsCommandPaletteOpen(true)}
+                  className="flex w-full items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+                  title="Open Command Palette (Cmd+K / Ctrl+K)"
+                >
+                  <Command className="w-3.5 h-3.5 text-indigo-400" />
+                  <span className="text-[11px] font-bold">Cmd+K</span>
+                </button>
+
+                <button
+                  onClick={() => setIsReportModalOpen(true)}
+                  className="flex w-full items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+                  title="Institutional Audit, CSV Export & Fee Distribution Ledger"
+                >
+                  <FileText className="w-3.5 h-3.5 text-blue-400" />
+                  <span className="text-[11px] font-bold">Export & Audit</span>
+                </button>
+              </div>
+            )}
           </div>
-
-          {/* Audio Synthesizer Toggle */}
-          <div className="hidden 2xl:block">
-            <AudioMuteButton />
-          </div>
-
-          {/* Command Palette Hotkey Button */}
-          <button
-            onClick={() => setIsCommandPaletteOpen(true)}
-            className="hidden 2xl:flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
-            title="Open Command Palette (Cmd+K / Ctrl+K)"
-          >
-            <Command className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="text-[11px] font-bold">Cmd+K</span>
-          </button>
-
-          {/* Institutional Compliance Audit & Export */}
-          <button
-            onClick={() => setIsReportModalOpen(true)}
-            className="hidden 2xl:flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
-            title="Institutional Audit, CSV Export & Fee Distribution Ledger"
-          >
-            <FileText className="w-3.5 h-3.5 text-blue-400" />
-            <span className="text-[11px] font-bold">Export & Audit</span>
-          </button>
 
           {/* Production Deposit Button */}
           <button
