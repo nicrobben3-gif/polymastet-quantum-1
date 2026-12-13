@@ -89,6 +89,14 @@ import { SystemHeartbeatPanel } from './components/SystemHeartbeatPanel';
 import { globalAuthManager, IUserProfile } from './auth/authManager';
 import { globalAiTrader } from './autopilot/aiTraderEngine';
 
+// Keep the header autopilot pill short once equity reaches millions so the control cluster still fits beside the brand.
+const formatHeaderEquity = (usd: number): string => {
+  const millions = Math.round(usd / 100_000) / 10;
+  if (millions >= 1000) return `$${(millions / 1000).toFixed(1)}B`;
+  if (millions >= 1) return `$${millions.toFixed(1)}M`;
+  return `$${usd.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+};
+
 export const CATEGORY_META: Record<StrategyCategory, { label: string; icon: string; description: string; badgeColor: string }> = {
   MOMENTUM_TREND: {
     label: 'Momentum & Trend',
@@ -225,6 +233,7 @@ export default function App() {
   const [isLiveConfirmOpen, setIsLiveConfirmOpen] = useState<boolean>(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
   const [isReportModalOpen, setIsReportModalOpen] = useState<boolean>(false);
+  const [isHeaderControlsOpen, setIsHeaderControlsOpen] = useState<boolean>(false);
 
   // Strategy Catalog Bulk Actions & Filtering State
   const [stratCategoryFilter, setStratCategoryFilter] = useState<string>('ALL');
@@ -398,7 +407,7 @@ export default function App() {
     <div className="min-h-screen bg-[#090b10] text-[#e2e8f0] flex flex-col antialiased selection:bg-blue-600/30">
       {/* 1. TOP INSTITUTIONAL STATUS BAR */}
       <header className="border-b border-[#1b2230] bg-[#0c0f17]/90 backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-40">
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3 md:flex-none">
           <div className="w-8 h-8 rounded bg-gradient-to-tr from-blue-700 to-indigo-500 flex items-center justify-center font-mono font-bold text-white shadow-sm shadow-blue-500/20">
             PQ
           </div>
@@ -407,7 +416,7 @@ export default function App() {
               <h1 className="font-semibold tracking-tight text-white text-sm">PolyMaster Quantum</h1>
               <span className="text-xs text-[#64748b]">v3.4.2 · Unified Engine</span>
             </div>
-            <div className="text-[11px] text-[#94a3b8] flex flex-wrap items-center gap-2">
+            <div className="text-[11px] text-[#94a3b8] hidden flex-wrap items-center gap-2 sm:flex">
               <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
               <span>10 Synthesized Bots</span>
               <span className="text-[#334155]">/</span>
@@ -418,12 +427,31 @@ export default function App() {
           </div>
         </div>
 
+        {/* Collapses the control cluster below md, where it would otherwise wrap into several rows */}
+        <button
+          onClick={() => setIsHeaderControlsOpen((open) => !open)}
+          aria-expanded={isHeaderControlsOpen}
+          aria-controls="header-controls"
+          className="md:hidden shrink-0 flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 text-[#94a3b8] hover:text-white bg-[#131824] hover:bg-[#1b2230] border border-[#1b2230] rounded transition-colors cursor-pointer"
+        >
+          <Sliders className="w-3.5 h-3.5" />
+          <span>Controls</span>
+        </button>
+
         {/* Status Indicators & Master Controls */}
-        <div className="flex w-full flex-wrap items-center justify-end gap-2 xl:flex-1">
+        <div
+          id="header-controls"
+          onClick={(e) => {
+            // On phones, collapse the expanded cluster once a control is used so the header stops covering content.
+            // md+ keeps the cluster permanently visible, so clearing the state there changes nothing.
+            if ((e.target as HTMLElement).closest('button')) setIsHeaderControlsOpen(false);
+          }}
+          className={`${isHeaderControlsOpen ? 'flex' : 'hidden'} w-full flex-wrap items-center justify-end gap-2 md:flex min-[1400px]:flex-1`}
+        >
           {/* Hands-Free Autopilot Status & Quick Open */}
           <button
             onClick={() => setActiveTab('autopilot')}
-            className="flex items-center gap-2 text-xs font-mono px-3 py-1.5 bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700/70 rounded transition-all cursor-pointer shadow-sm shadow-emerald-950"
+            className="hidden lg:flex items-center gap-2 text-xs font-mono px-3 py-1.5 bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700/70 rounded transition-all cursor-pointer shadow-sm shadow-emerald-950"
             title="Click to manage Hands-Free Autonomous AI Trader"
           >
             <span className="flex h-2 w-2 relative">
@@ -435,17 +463,17 @@ export default function App() {
               <span>AI AUTOPILOT: ON</span>
             </span>
             <span className="text-[#64748b] hidden sm:inline">|</span>
-            <span className="text-white font-bold hidden sm:inline">${portfolioState.equityUsd.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+            <span className="text-white font-bold hidden sm:inline">{formatHeaderEquity(portfolioState.equityUsd)}</span>
           </button>
 
           {/* Quadruple Safety Audit Button */}
           <button
             onClick={() => setIsSafetyModalOpen(true)}
-            className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
+            className="hidden 2xl:flex items-center gap-1.5 text-xs font-mono px-2.5 py-1 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
             title="Open Institutional Quadruple Safety Checklist & Audit"
           >
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span className="hidden xl:inline">QUADRUPLE SAFETY:</span>
+            <span>QUADRUPLE SAFETY:</span>
             <span className="text-emerald-400 font-bold">ACTIVE</span>
           </button>
 
@@ -472,7 +500,7 @@ export default function App() {
           </button>
 
           {/* Engine State Indicator */}
-          <div className="flex items-center text-xs font-mono px-2.5 py-1 bg-[#131924] border border-[#232d3f] rounded">
+          <div className="hidden 2xl:flex items-center text-xs font-mono px-2.5 py-1 bg-[#131924] border border-[#232d3f] rounded">
             <span className="text-[#64748b] mr-1.5">ENGINE:</span>
             <span className={botStatus.state === 'RUNNING' ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
               {botStatus.state}
@@ -508,6 +536,7 @@ export default function App() {
               globalOrchestrator.setKillSwitch(next);
               if (next) globalSoundFX.playKillSwitch();
             }}
+            title={riskConfig.killSwitchActive ? 'Kill switch engaged' : 'Engage kill switch'}
             className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded transition-all cursor-pointer ${
               riskConfig.killSwitchActive
                 ? 'bg-rose-600 text-white animate-pulse'
@@ -515,19 +544,23 @@ export default function App() {
             }`}
           >
             <Flame className="w-3.5 h-3.5 text-rose-400" />
-            <span>{riskConfig.killSwitchActive ? 'KILL SWITCH ENGAGED' : 'Kill Switch'}</span>
+            <span>{riskConfig.killSwitchActive ? 'KS ENGAGED' : 'Kill Switch'}</span>
           </button>
 
           {/* Network Latency Badge */}
-          <NetworkStatusBadge />
+          <div className="hidden 2xl:block">
+            <NetworkStatusBadge />
+          </div>
 
           {/* Audio Synthesizer Toggle */}
-          <AudioMuteButton />
+          <div className="hidden 2xl:block">
+            <AudioMuteButton />
+          </div>
 
           {/* Command Palette Hotkey Button */}
           <button
             onClick={() => setIsCommandPaletteOpen(true)}
-            className="hidden sm:flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+            className="hidden 2xl:flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
             title="Open Command Palette (Cmd+K / Ctrl+K)"
           >
             <Command className="w-3.5 h-3.5 text-indigo-400" />
@@ -537,11 +570,11 @@ export default function App() {
           {/* Institutional Compliance Audit & Export */}
           <button
             onClick={() => setIsReportModalOpen(true)}
-            className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+            className="hidden 2xl:flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
             title="Institutional Audit, CSV Export & Fee Distribution Ledger"
           >
             <FileText className="w-3.5 h-3.5 text-blue-400" />
-            <span className="hidden md:inline text-[11px] font-bold">Export & Audit</span>
+            <span className="text-[11px] font-bold">Export & Audit</span>
           </button>
 
           {/* Production Deposit Button */}

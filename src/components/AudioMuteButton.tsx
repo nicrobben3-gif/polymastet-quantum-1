@@ -26,7 +26,7 @@ export const AudioMuteButton: React.FC = () => {
       title={isMuted ? 'Unmute Audio Chimes & Risk Alerts' : 'Mute Sound FX'}
     >
       {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-      <span className="hidden xl:inline text-[11px] font-bold">{isMuted ? 'Muted' : 'Audio On'}</span>
+      <span className="text-[11px] font-bold">{isMuted ? 'Muted' : 'Audio On'}</span>
     </button>
   );
 };
