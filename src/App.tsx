@@ -552,7 +552,7 @@ export default function App() {
               >
                 <button
                   onClick={() => setIsSafetyModalOpen(true)}
-                  className="flex w-full items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
+                  className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
                   title="Open Institutional Quadruple Safety Checklist & Audit"
                 >
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -560,23 +560,21 @@ export default function App() {
                   <span className="text-emerald-400 font-bold">ACTIVE</span>
                 </button>
 
-                <div className="flex w-full items-center text-xs font-mono px-2.5 py-1.5 bg-[#131924] border border-[#232d3f] rounded">
+                <div className="flex items-center text-xs font-mono px-2.5 py-1.5 bg-[#131924] border border-[#232d3f] rounded">
                   <span className="text-[#64748b] mr-1.5">ENGINE:</span>
                   <span className={botStatus.state === 'RUNNING' ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
                     {botStatus.state}
                   </span>
                 </div>
 
-                <div className="flex w-full [&>*]:w-full">
+                <div className="flex flex-col gap-1.5 [&_button]:w-full">
                   <NetworkStatusBadge />
-                </div>
-                <div className="flex w-full [&>*]:w-full">
                   <AudioMuteButton />
                 </div>
 
                 <button
                   onClick={() => setIsCommandPaletteOpen(true)}
-                  className="flex w-full items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+                  className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
                   title="Open Command Palette (Cmd+K / Ctrl+K)"
                 >
                   <Command className="w-3.5 h-3.5 text-indigo-400" />
@@ -585,7 +583,7 @@ export default function App() {
 
                 <button
                   onClick={() => setIsReportModalOpen(true)}
-                  className="flex w-full items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+                  className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
                   title="Institutional Audit, CSV Export & Fee Distribution Ledger"
                 >
                   <FileText className="w-3.5 h-3.5 text-blue-400" />
