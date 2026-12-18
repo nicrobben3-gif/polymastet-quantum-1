@@ -235,6 +235,7 @@ export default function App() {
   const [isReportModalOpen, setIsReportModalOpen] = useState<boolean>(false);
   const [isHeaderControlsOpen, setIsHeaderControlsOpen] = useState<boolean>(false);
   const [isHeaderToolsOpen, setIsHeaderToolsOpen] = useState<boolean>(false);
+  const headerToolsRef = useRef<HTMLDivElement>(null);
 
   // Strategy Catalog Bulk Actions & Filtering State
   const [stratCategoryFilter, setStratCategoryFilter] = useState<string>('ALL');
@@ -249,6 +250,11 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setIsCommandPaletteOpen(prev => !prev);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setIsHeaderToolsOpen(false);
         return;
       }
 
@@ -274,6 +280,16 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  // Close the header Tools menu on a click outside it.
+  useEffect(() => {
+    if (!isHeaderToolsOpen) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (!headerToolsRef.current?.contains(e.target as Node)) setIsHeaderToolsOpen(false);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    return () => document.removeEventListener('mousedown', handleMouseDown);
+  }, [isHeaderToolsOpen]);
 
   const triggerBulkFeedback = (message: string, type: 'success' | 'info' | 'warning' = 'success') => {
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
@@ -530,7 +546,7 @@ export default function App() {
           </button>
 
           {/* Secondary status indicators and tools. Inline from 2xl they would push the cluster onto a second line, so they sit in one menu instead. */}
-          <div className="relative hidden 2xl:block">
+          <div ref={headerToolsRef} className="relative hidden 2xl:block">
             <button
               onClick={() => setIsHeaderToolsOpen((open) => !open)}
               aria-expanded={isHeaderToolsOpen}
