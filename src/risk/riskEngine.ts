@@ -268,13 +268,18 @@ export class HardRiskEngine {
       violations.push('MISSING_STOP_LOSS');
     }
 
-    // 7. Maximum Risk Per Trade ($ at risk if stop loss hit)
+    // 7. Maximum Order Size ($ notional per order)
+    if (proposedSizeUsd > this.config.maxPositionSizeUsd) {
+      violations.push('POSITION_SIZE_EXCEEDED');
+    }
+
+    // 8. Maximum Risk Per Trade ($ at risk if stop loss hit)
     const priceDelta = Math.abs(signal.entryPrice - signal.stopLoss);
     const stopLossPct = signal.entryPrice > 0 ? priceDelta / signal.entryPrice : 0.05;
     const capitalAtRiskUsd = proposedSizeUsd * stopLossPct;
     const maxRiskAllowedUsd = (this.config.maxRiskPerTradePct / 100) * portfolio.equityUsd;
 
-    if (capitalAtRiskUsd > maxRiskAllowedUsd) {
+    if (capitalAtRiskUsd > maxRiskAllowedUsd && !violations.includes('POSITION_SIZE_EXCEEDED')) {
       violations.push('POSITION_SIZE_EXCEEDED');
     }
 
@@ -312,8 +317,8 @@ export class HardRiskEngine {
     // Sizing adjustment if position size exceeded but other conditions pass
     let adjustedSizeUsd = proposedSizeUsd;
     if (violations.length === 1 && violations[0] === 'POSITION_SIZE_EXCEEDED') {
-      // Scale down to exact max allowable risk
-      adjustedSizeUsd = (maxRiskAllowedUsd / stopLossPct);
+      // Scale down to the tightest of the risk-per-trade and max order size caps
+      adjustedSizeUsd = Math.min(maxRiskAllowedUsd / stopLossPct, this.config.maxPositionSizeUsd);
       if (adjustedSizeUsd >= 50) {
         return {
           approved: true,

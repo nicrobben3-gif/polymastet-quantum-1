@@ -51,7 +51,9 @@ export class DataQualityChecker {
     }
 
     // 3. Outlier and flash spike detection
-    const history = this.lastPrices.get(tick.symbol) || [];
+    // Track each prediction outcome separately so YES and NO prices do not mix.
+    const historyKey = tick.contractOutcome ? `${tick.symbol}:${tick.contractOutcome}` : tick.symbol;
+    const history = this.lastPrices.get(historyKey) || [];
     if (history.length >= 5) {
       const mean = history.reduce((a, b) => a + b, 0) / history.length;
       const variance = history.reduce((sum, p) => sum + Math.pow(p - mean, 2), 0) / history.length;
@@ -70,7 +72,7 @@ export class DataQualityChecker {
     // Update history ring buffer
     history.push(tick.lastPrice);
     if (history.length > 20) history.shift();
-    this.lastPrices.set(tick.symbol, history);
+    this.lastPrices.set(historyKey, history);
 
     return {
       isValid: errors.length === 0,

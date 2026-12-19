@@ -63,9 +63,9 @@ export class MasterOrchestrator {
     };
   }
 
-  public setMode(newMode: TradingMode, forceConfirm: boolean = true) {
-    if (newMode === 'LIVE' && !forceConfirm && process.env.LIVE_TRADING_ENABLED !== 'true') {
-      this.log('WARN', 'Cannot switch to LIVE: Confirmation required.');
+  public setMode(newMode: TradingMode) {
+    if (newMode === 'LIVE' && (typeof process === 'undefined' || process.env?.LIVE_TRADING_ENABLED !== 'true')) {
+      this.log('ERROR', '[LIVE_TRADING_DISABLED] Cannot switch to LIVE: LIVE_TRADING_ENABLED must be set to "true" in the server environment. Restart the server with LIVE_TRADING_ENABLED=true.');
       return false;
     }
     this.mode = newMode;
@@ -206,9 +206,10 @@ export class MasterOrchestrator {
 
     // In LIVE mode or when live venue feed is active, incorporate live venue markets
     const liveMarkets = globalLiveVenueFeed.getAllLiveMarkets();
-    if (this.mode === 'LIVE' && liveMarkets.length > 0) {
+    const liveYesMarkets = liveMarkets.filter(lm => lm.contractOutcome !== 'NO');
+    if (this.mode === 'LIVE' && liveYesMarkets.length > 0) {
       // Prioritize live venue quotes over paper quotes
-      const liveSymbolMap = new Map(liveMarkets.map(lm => [lm.symbol, lm]));
+      const liveSymbolMap = new Map(liveYesMarkets.map(lm => [lm.symbol, lm]));
       markets = markets.map(m => liveSymbolMap.get(m.symbol) || m);
     }
 
@@ -228,6 +229,16 @@ export class MasterOrchestrator {
       const ob = globalMarketFeed.getOrderBook(m.symbol);
       if (ob) orderbookMap.set(m.symbol, ob);
       globalPortfolio.updateMarketPrice(m);
+    }
+
+    // Mark live outcome quotes not already applied above (such as Polymarket NO).
+    if (this.mode === 'LIVE' && liveMarkets.length > 0) {
+      const markedKeys = new Set(markets.map(m => `${m.symbol}:${m.contractOutcome ?? 'YES'}`));
+      for (const lm of liveMarkets) {
+        if (markedKeys.has(`${lm.symbol}:${lm.contractOutcome ?? 'YES'}`)) continue;
+        if (!globalQualityChecker.validate(lm).isValid) continue;
+        globalPortfolio.updateMarketPrice(lm);
+      }
     }
 
     // 1b. Autonomous AI Trader: Active Position Management & Profit Harvesting

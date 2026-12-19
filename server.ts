@@ -16,6 +16,7 @@ import { globalDbPool } from './src/db/dbPool';
 import { globalTelegramNotifier } from './src/observability/telegramAlerts';
 import { globalVenueRegistry } from './src/execution/adapters/venueRegistry';
 import { globalLiveVenueFeed } from './src/data/liveVenueFeed';
+import { globalKrakenMcp } from './src/kraken/krakenMcpClient';
 
 dotenv.config();
 
@@ -142,7 +143,9 @@ app.get('/api/status', (_req: Request, res: Response) => {
 app.get('/api/venues', (_req: Request, res: Response) => {
   res.json({
     venues: globalVenueRegistry.getAllStatuses(),
-    liveTradingEnabled: globalExecutionEngine.isLiveMode()
+    liveTradingEnabled: globalExecutionEngine.isLiveMode(),
+    liveTradingEnvEnabled: process.env.LIVE_TRADING_ENABLED === 'true',
+    tradingMode: globalOrchestrator.getStatus().mode
   });
 });
 
@@ -165,7 +168,7 @@ app.get('/api/audit', (_req: Request, res: Response) => {
 // Trading endpoint with strict schema validation and rate limiting
 app.post('/api/orders', apiRateLimiter(20, 10000), async (req: Request, res: Response) => {
   try {
-    const { symbol, venue, direction, orderType, size, price, stopPrice, takeProfitPrice, clientOrderId } = req.body;
+    const { symbol, venue, direction, orderType, outcome, size, price, stopPrice, takeProfitPrice, clientOrderId } = req.body;
     
     // Strict Input Validation
     if (!symbol || typeof symbol !== 'string' || symbol.length > 80) {
@@ -181,12 +184,21 @@ app.post('/api/orders', apiRateLimiter(20, 10000), async (req: Request, res: Res
     if (isNaN(parsedSize) || parsedSize <= 0) {
       return res.status(400).json({ success: false, message: 'Size must be a positive number' });
     }
+    let parsedOutcome: 'YES' | 'NO' | undefined;
+    if (outcome !== undefined && outcome !== null && outcome !== '') {
+      const normalizedOutcome = String(outcome).toUpperCase();
+      if (normalizedOutcome !== 'YES' && normalizedOutcome !== 'NO') {
+        return res.status(400).json({ success: false, message: 'Invalid outcome parameter. Must be YES or NO.' });
+      }
+      parsedOutcome = normalizedOutcome;
+    }
 
     const result = await globalExecutionEngine.submitOrder({
       symbol: symbol.trim(),
       venue: venue as any,
       direction,
       orderType: orderType || 'MARKET',
+      outcome: parsedOutcome,
       size: parsedSize,
       price: price ? parseFloat(price) : undefined,
       stopPrice: stopPrice ? parseFloat(stopPrice) : undefined,
@@ -194,7 +206,8 @@ app.post('/api/orders', apiRateLimiter(20, 10000), async (req: Request, res: Res
       clientOrderId: clientOrderId ? String(clientOrderId).slice(0, 64) : undefined
     });
 
-    return res.status(result.success ? 200 : 422).json(result);
+    const status = result.success ? 200 : result.message.includes('[LIVE_TRADING_DISABLED]') ? 403 : 422;
+    return res.status(status).json(result);
   } catch (err: any) {
     globalLogger.error(`API order submission exception: ${err.message}`);
     return res.status(500).json({ success: false, message: 'Internal execution processing error' });
@@ -215,18 +228,73 @@ app.post('/api/kill-switch', (req: Request, res: Response) => {
   return res.json({ success: true, killSwitchActive: active });
 });
 
+// -----------------------------------------------------------------------------
+// KRAKEN MCP BRIDGE (local kraken-mcp server over stdio, read-only tools only)
+// -----------------------------------------------------------------------------
+app.get('/api/kraken/mcp/status', async (_req: Request, res: Response) => {
+  try {
+    await globalKrakenMcp.ensureConnected();
+  } catch {
+    // The status object carries the connection error.
+  }
+  res.json(globalKrakenMcp.getStatus());
+});
+
+app.get('/api/kraken/mcp/tools', async (_req: Request, res: Response) => {
+  try {
+    const tools = await globalKrakenMcp.listTools();
+    return res.json({ success: true, tools });
+  } catch (err: any) {
+    return res.status(503).json({ success: false, message: err.message, tools: [] });
+  }
+});
+
+app.post('/api/kraken/mcp/call', apiRateLimiter(20, 10000), async (req: Request, res: Response) => {
+  const { name, arguments: args } = req.body || {};
+  if (typeof name !== 'string' || !/^[a-z0-9_]{1,80}$/.test(name)) {
+    return res.status(400).json({ success: false, message: 'Invalid tool name.' });
+  }
+  if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+    return res.status(400).json({ success: false, message: 'Tool arguments must be an object.' });
+  }
+
+  try {
+    const result = await globalKrakenMcp.callTool(name, args || {});
+    if (!result.success) {
+      return res.status(result.blocked ? 403 : 422).json(result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    globalLogger.error(`Kraken MCP tool call failed: ${err.message}`);
+    return res.status(503).json({ success: false, tool: name, message: err.message || 'Kraken MCP unavailable.' });
+  }
+});
+
 // Environment Contract Validator
 function validateEnvironmentContract() {
-  const mode = process.env.TRADING_MODE || 'PAPER';
+  const mode = (process.env.TRADING_MODE || 'PAPER').toUpperCase();
   const liveEnabled = process.env.LIVE_TRADING_ENABLED === 'true';
 
   globalLogger.info(`[STARTUP_AUDIT] Mode: ${mode} | Live Trading Enabled: ${liveEnabled}`);
 
-  if (isProduction && liveEnabled) {
+  if (mode === 'LIVE' && !liveEnabled) {
+    globalLogger.warn('[STARTUP_WARNING] TRADING_MODE=LIVE requires LIVE_TRADING_ENABLED=true. Live mode and live orders are blocked; server starts in PAPER mode.');
+  } else if (liveEnabled && mode !== 'LIVE') {
+    globalLogger.warn('[STARTUP_WARNING] LIVE_TRADING_ENABLED=true but TRADING_MODE is not LIVE. Server starts in PAPER mode; switch to LIVE mode explicitly to place live orders.');
+  }
+
+  globalOrchestrator.setMode(mode === 'LIVE' && liveEnabled ? 'LIVE' : 'PAPER');
+
+  if (liveEnabled) {
     const statuses = globalVenueRegistry.getAllStatuses();
-    const anyConfigured = statuses.some(s => s.configured);
-    if (!anyConfigured) {
-      globalLogger.warn('[STARTUP_WARNING] LIVE_TRADING_ENABLED=true but no venue API credentials were found in environment. Live orders will fail closed until keys are configured.');
+    const missing = statuses.filter(s => !s.configured).map(s => `${s.venue} (${s.missingVariables.join(', ')})`);
+    const configured = statuses.filter(s => s.configured).map(s => s.venue);
+
+    if (missing.length > 0) {
+      globalLogger.warn(`[STARTUP_WARNING] Live mode is enabled but credentials are missing for: ${missing.join('; ')}. Live orders for these venues will fail closed with [LIVE_EXECUTION_BLOCKED] until the variables are added.`);
+    }
+    if (configured.length > 0) {
+      globalLogger.info(`[STARTUP_AUDIT] Configured live venues: ${configured.join(', ')}`);
     }
   }
 }
@@ -265,6 +333,7 @@ async function bootstrapServer() {
     globalLogger.info(`Received ${signal}. Starting graceful shutdown...`);
     globalOrchestrator.stop();
     globalLiveVenueFeed.stop();
+    globalKrakenMcp.disconnect();
     server.close(() => {
       globalLogger.info('HTTP server closed. Exiting process safely.');
       process.exit(0);

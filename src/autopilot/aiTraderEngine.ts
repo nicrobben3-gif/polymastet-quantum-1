@@ -9,6 +9,7 @@ import { globalRiskEngine } from '../risk/riskEngine';
 import { IPosition, ITreasuryWithdrawalReceipt, ITreasuryFeeConfig } from '../types/portfolio';
 import { ITradingSignal, SignalDirection } from '../types/signal';
 import { IMarketData } from '../types/market';
+import { PredictionOutcome } from '../types/execution';
 
 export type AiRiskProfile = 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE';
 
@@ -19,6 +20,7 @@ export interface IAiDecisionLog {
   type: 'ENTRY' | 'HARVEST' | 'COMPOUND' | 'STOP_PROTECT' | 'DEPOSIT' | 'WITHDRAW' | 'REBALANCE';
   symbol?: string;
   venue?: string;
+  outcome?: PredictionOutcome;
   action: SignalDirection | 'DEPOSIT' | 'WITHDRAW' | 'REBALANCE';
   amountUsd: number;
   pnlUsd?: number;
@@ -287,6 +289,7 @@ export class AiTraderEngine {
           venue: pos.venue,
           direction: exitDirection,
           orderType: 'MARKET',
+          outcome: pos.outcome,
           size: pos.size,
           price: pos.currentPrice,
           strategyId: 'ai_autopilot_harvest',
@@ -305,6 +308,7 @@ export class AiTraderEngine {
           type: decisionType,
           symbol: pos.symbol,
           venue: pos.venue,
+          outcome: pos.outcome,
           action: exitDirection,
           amountUsd: pos.notionalUsd,
           pnlUsd,
@@ -454,6 +458,7 @@ export class AiTraderEngine {
         type: 'COMPOUND',
         symbol: targetMarket.symbol,
         venue: targetMarket.venue,
+        outcome: targetMarket.venue === 'polymarket' ? 'YES' : undefined,
         action: targetDirection,
         amountUsd: targetSizeUsd,
         strategyId: 'ai_upside_retrade',
@@ -545,6 +550,7 @@ export class AiTraderEngine {
           type: 'ENTRY',
           symbol: sig.symbol,
           venue: sig.venue,
+          outcome: sig.venue === 'polymarket' ? 'YES' : undefined,
           action: sig.direction,
           amountUsd: targetSizeUsd,
           strategyId: sig.strategy,

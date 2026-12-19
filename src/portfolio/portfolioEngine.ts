@@ -4,11 +4,16 @@
  */
 
 import { IDepositReceipt, IPortfolioState, IPosition, ITreasuryFeeConfig, ITreasuryWithdrawalReceipt } from '../types/portfolio';
-import { IFill, IOrder } from '../types/execution';
+import { IFill, IOrder, PredictionOutcome } from '../types/execution';
 import { IMarketData, VenueId } from '../types/market';
 import { globalProfitSplitterEngine } from '../core/profitSplitterEngine';
 
 export type PortfolioTradingMode = 'PAPER' | 'LIVE';
+
+function positionKey(symbol: string, venue: VenueId, outcome?: PredictionOutcome): string {
+  if (venue !== 'polymarket') return symbol;
+  return `${symbol}:${outcome === 'NO' ? 'NO' : 'YES'}`;
+}
 
 function createInitialPortfolioState(capital: number): IPortfolioState {
   return {
@@ -140,8 +145,13 @@ export class PortfolioEngine {
     return Array.from(this.currentPositions.values());
   }
 
-  public getPosition(symbol: string): IPosition | undefined {
-    return this.currentPositions.get(symbol);
+  public getPosition(symbol: string, outcome?: PredictionOutcome): IPosition | undefined {
+    if (outcome) {
+      return this.currentPositions.get(positionKey(symbol, 'polymarket', outcome)) ?? this.currentPositions.get(symbol);
+    }
+    return this.currentPositions.get(symbol)
+      ?? this.currentPositions.get(positionKey(symbol, 'polymarket', 'YES'))
+      ?? this.currentPositions.get(positionKey(symbol, 'polymarket', 'NO'));
   }
 
   private fillsHistory: IFill[] = [];
@@ -161,18 +171,23 @@ export class PortfolioEngine {
 
     const state = this.currentState;
     const positions = this.currentPositions;
+    const outcome: PredictionOutcome | undefined = fill.venue === 'polymarket'
+      ? (order.outcome === 'NO' ? 'NO' : 'YES')
+      : order.outcome;
+    const posKey = positionKey(fill.symbol, fill.venue, outcome);
 
     state.cashUsd -= fill.feeUsd;
     state.totalTrades += 1;
 
-    let position = positions.get(fill.symbol);
+    let position = positions.get(posKey);
 
     if (!position) {
       // New position opened
       position = {
-        id: `POS_${Date.now()}_${fill.symbol}`,
+        id: `POS_${Date.now()}_${posKey}`,
         symbol: fill.symbol,
         venue: fill.venue,
+        outcome,
         direction: isBuy ? 'LONG' : 'SHORT',
         size: fill.size,
         entryPrice: fill.price,
@@ -192,7 +207,7 @@ export class PortfolioEngine {
         peakPrice: fill.price,
         peakPnlPct: 0
       };
-      positions.set(fill.symbol, position);
+      positions.set(posKey, position);
     } else {
       // Position update or close
       if ((position.direction === 'LONG' && isBuy) || (position.direction === 'SHORT' && !isBuy)) {
@@ -215,7 +230,7 @@ export class PortfolioEngine {
         position.size -= closedSize;
 
         if (position.size <= 0.0001) {
-          positions.delete(fill.symbol);
+          positions.delete(posKey);
         } else {
           position.notionalUsd = position.size * position.currentPrice;
         }
@@ -226,7 +241,7 @@ export class PortfolioEngine {
   }
 
   public updateMarketPrice(market: IMarketData) {
-    const pos = this.currentPositions.get(market.symbol);
+    const pos = this.currentPositions.get(positionKey(market.symbol, market.venue, market.contractOutcome));
     if (!pos) return;
 
     pos.currentPrice = market.lastPrice;

@@ -22,8 +22,9 @@ export const NetworkStatusBadge: React.FC = () => {
     return () => unsub();
   }, []);
 
+  // Clicks inside this badge must not close the header Tools menu or the phone Controls panel.
   return (
-    <div className="relative">
+    <div className="relative" onClick={(e) => e.stopPropagation()}>
       <button
         onClick={() => setIsOpen(!isOpen)}
         className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-cyan-500/40 text-xs font-mono transition-all cursor-pointer shadow-sm"

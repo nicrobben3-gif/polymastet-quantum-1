@@ -5,11 +5,13 @@
 
 import { VenueId } from './market';
 import { SignalDirection } from './signal';
+import { PredictionOutcome } from './execution';
 
 export interface IPosition {
   id: string;
   symbol: string;
   venue: VenueId;
+  outcome?: PredictionOutcome;
   direction: 'LONG' | 'SHORT';
   size: number;
   entryPrice: number;

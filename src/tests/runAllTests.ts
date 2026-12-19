@@ -18,9 +18,17 @@ import { NovigPredictionMarketEngine } from '../prediction/novigEngine';
 import { globalExecutionEngine } from '../execution/executionEngine';
 import { globalOrchestrator } from '../core/orchestrator';
 import { globalVenueRegistry } from '../execution/adapters/venueRegistry';
+import { PolymarketClobAdapter } from '../execution/adapters/polymarketClobAdapter';
+import { KalshiAdapter } from '../execution/adapters/kalshiAdapter';
+import { SolanaAdapter } from '../execution/adapters/solanaAdapter';
+import { checkLiveOrderSafety } from '../execution/liveOrderSafety';
+import type { IVenueAdapter, IVenueExecutionResult, IVenueOrderParams } from '../execution/adapters/types';
+import { getPolymarketToken, registerPolymarketTokens } from '../data/polymarketTokenMap';
+import { LiveVenueFeedManager, globalLiveVenueFeed } from '../data/liveVenueFeed';
 import { globalDbPool } from '../db/dbPool';
 import { globalBacktester } from '../backtesting/backtestingEngine';
 import { IMarketData } from '../types/market';
+import { IFill } from '../types/execution';
 import { ITradingSignal } from '../types/signal';
 import { IPortfolioState } from '../types/portfolio';
 
@@ -744,7 +752,9 @@ export class ComprehensiveTestSuite {
       const activeIsLive = testPortfolio.getTradingMode() === 'LIVE';
       const activeStateIsZero = testPortfolio.getState().cashUsd === 0 && testPortfolio.getState().equityUsd === 0;
 
-      // Check 4: Zero Live Capital Blocker in ExecutionEngine
+      // Check 4: Zero Live Capital Blocker in ExecutionEngine (live env gate enabled for this check)
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      process.env.LIVE_TRADING_ENABLED = 'true';
       globalPortfolio.setTradingMode('LIVE');
       const mockOrderRes = await globalExecutionEngine.submitOrder({
         symbol: 'POLY:US_PRES_2028_DEM',
@@ -757,6 +767,8 @@ export class ComprehensiveTestSuite {
       const orderBlockedByZeroBalance = mockOrderRes.success === false &&
         mockOrderRes.message.includes('QUADRUPLE_SAFETY_GATE_1_REJECTED');
       globalPortfolio.setTradingMode('PAPER');
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
 
       // Check 5: Live Deposit correctly unlocks live execution
       testPortfolio.depositCash(2500, 'USDC (Solana)', '0xTEST_LIVE_DEP', 'GmRZ...ZwUbm', 'test_user', 'LIVE');
@@ -812,6 +824,8 @@ export class ComprehensiveTestSuite {
     {
       const start = performance.now();
       const prevMode = globalExecutionEngine.isLiveMode();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      process.env.LIVE_TRADING_ENABLED = 'true';
       globalExecutionEngine.setLiveTradingEnabled(true);
       globalPortfolio.setTradingMode('LIVE');
 
@@ -834,6 +848,8 @@ export class ComprehensiveTestSuite {
       // Restore paper mode
       globalExecutionEngine.setLiveTradingEnabled(prevMode);
       globalPortfolio.setTradingMode('PAPER');
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
 
       results.push({
         category: 'Failure: Live Trading Fail-Safe',
@@ -1172,6 +1188,712 @@ export class ComprehensiveTestSuite {
         message: killSwitchWorks
           ? 'Emergency Kill Switch verified: Transitions orchestrator to EMERGENCY_HALT, cancels open orders, and blocks subsequent entries with QUADRUPLE_SAFETY_GATE_2_REJECTED.'
           : 'Kill switch verification failed.'
+      });
+    }
+
+    // UNIT TEST 26: LIVE_TRADING_ENABLED Environment Gate
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevTradingMode = process.env.TRADING_MODE;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+
+      delete process.env.TRADING_MODE;
+      process.env.LIVE_TRADING_ENABLED = 'false';
+      globalExecutionEngine.setLiveTradingEnabled(true);
+      const engineRefused = globalExecutionEngine.isLiveMode() === false;
+      const modeRefused = globalOrchestrator.setMode('LIVE') === false && globalOrchestrator.getStatus().mode === 'PAPER';
+      const guardRefused = checkLiveOrderSafety({
+        symbol: 'KALSHI:GATE_TEST', venue: 'kalshi', direction: 'BUY', orderType: 'LIMIT',
+        size: 10, price: 0.5, clientOrderId: 'gate-test', maxSlippageBps: 30
+      });
+      const guardBlocked = !guardRefused.allowed && guardRefused.message.startsWith('[LIVE_TRADING_DISABLED]');
+
+      globalPortfolio.setTradingMode('LIVE');
+      const liveOrder = await globalExecutionEngine.submitOrder({
+        symbol: `POLY:GATE_TEST_${Date.now()}`, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT',
+        size: 10, price: 0.5, clientOrderId: `gate-${Date.now()}`
+      });
+      const liveBlocked = liveOrder.success === false && liveOrder.message.startsWith('[LIVE_TRADING_DISABLED]');
+      globalPortfolio.setTradingMode('PAPER');
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      const modeAllowed = globalOrchestrator.setMode('LIVE') === true && globalOrchestrator.getStatus().mode === 'LIVE' && globalExecutionEngine.isLiveMode();
+      globalOrchestrator.setMode('PAPER');
+      globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+      if (prevTradingMode === undefined) delete process.env.TRADING_MODE;
+      else process.env.TRADING_MODE = prevTradingMode;
+
+      const passed = engineRefused && modeRefused && guardBlocked && liveBlocked && modeAllowed;
+      results.push({
+        category: 'Unit: Live Trading Gate',
+        name: 'LIVE_TRADING_ENABLED Required for Live Mode and Orders',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Live gate verified: with LIVE_TRADING_ENABLED=false the engine, orchestrator, and pre-signing guard reject live orders with [LIVE_TRADING_DISABLED]; with true, LIVE mode can be enabled.'
+          : 'LIVE_TRADING_ENABLED gate verification failed.'
+      });
+    }
+
+    // UNIT TEST 27: Missing Credentials and Market Mapping Errors
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const credKeys = ['POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_PASSPHRASE', 'POLYMARKET_PRIVATE_KEY', 'KALSHI_API_KEY', 'KALSHI_RSA_PRIVATE_KEY', 'KALSHI_API_SECRET', 'SOLANA_PRIVATE_KEY'];
+      const prevCreds: Record<string, string | undefined> = {};
+      for (const k of credKeys) { prevCreds[k] = process.env[k]; delete process.env[k]; }
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_CREDS_MAP', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      // Engine blocks live orders with missing credentials and lists the missing variables.
+      const missingCreds = await globalExecutionEngine.submitOrder({
+        symbol: 'POLY:12345678901234567890', venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT',
+        size: 10, price: 0.5, clientOrderId: `creds-${Date.now()}`
+      });
+      const engineMsgOk = missingCreds.success === false && missingCreds.message.includes('LIVE_EXECUTION_BLOCKED') && missingCreds.message.includes('POLYMARKET_PRIVATE_KEY') && missingCreds.message.includes('Add these variables');
+
+      const baseOrder = (over: Partial<IVenueOrderParams>): IVenueOrderParams => ({
+        symbol: 'KALSHI:TEST', venue: 'kalshi', direction: 'BUY', orderType: 'LIMIT',
+        size: 10, price: 0.5, clientOrderId: 'map-test', maxSlippageBps: 30, ...over
+      });
+      const polyMissing = await new PolymarketClobAdapter().submitOrder(baseOrder({ symbol: 'POLY:12345678901234567890', venue: 'polymarket' }));
+      const kalshiMissing = await new KalshiAdapter().submitOrder(baseOrder({}));
+      const solMissing = await new SolanaAdapter().submitOrder(baseOrder({ symbol: 'SOLANA:SOL/USDC', venue: 'solana' }));
+      const adapterCredsOk = polyMissing.message.includes('POLYMARKET_AUTH_MISSING') && kalshiMissing.message.includes('KALSHI_AUTH_MISSING') && solMissing.message.includes('SOLANA_AUTH_MISSING');
+
+      // With dummy credentials present, missing market mappings fail before any signing/network call.
+      process.env.POLYMARKET_API_KEY = 'test';
+      process.env.POLYMARKET_API_SECRET = 'dGVzdA==';
+      process.env.POLYMARKET_PASSPHRASE = 'test';
+      process.env.POLYMARKET_PRIVATE_KEY = '0x' + '11'.repeat(32);
+      process.env.KALSHI_API_KEY = 'test';
+      process.env.KALSHI_RSA_PRIVATE_KEY = 'not-a-pem';
+      process.env.SOLANA_PRIVATE_KEY = 'test';
+
+      const polyMap = await new PolymarketClobAdapter().submitOrder(baseOrder({ symbol: 'POLY:no such market', venue: 'polymarket' }));
+      const kalshiMap = await new KalshiAdapter().submitOrder(baseOrder({ symbol: 'KALSHI:' }));
+      const solMap = await new SolanaAdapter().submitOrder(baseOrder({ symbol: 'SOLANA:', venue: 'solana' }));
+      const mappingOk = polyMap.message.startsWith('[POLYMARKET_TOKEN_NOT_FOUND]') && polyMap.message.includes('Market mapping missing') &&
+        kalshiMap.message.startsWith('[KALSHI_TICKER_MISSING]') && kalshiMap.message.includes('Market mapping missing') &&
+        solMap.message.startsWith('[SOLANA_MARKET_MISSING]') && solMap.message.includes('Market mapping missing');
+
+      globalOrchestrator.setMode('PAPER');
+      globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+      for (const k of credKeys) {
+        if (prevCreds[k] === undefined) delete process.env[k];
+        else process.env[k] = prevCreds[k];
+      }
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+
+      const passed = engineMsgOk && adapterCredsOk && mappingOk;
+      results.push({
+        category: 'Failure: Live Order Errors',
+        name: 'Missing Credentials and Missing Market Mapping Messages',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Missing-input errors verified: live orders without credentials fail with [LIVE_EXECUTION_BLOCKED]/[VENUE_AUTH_MISSING] messages; missing Polymarket, Kalshi, and Solana mappings fail with clear mapping errors before signing.'
+          : `Missing-input error checks failed (engine=${engineMsgOk}, adapters=${adapterCredsOk}, mappings=${mappingOk}).`
+      });
+    }
+
+    // UNIT TEST 28: Rejected and Unconfirmed Exchange Responses
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const originalAdapter = globalVenueRegistry.getAdapter('polymarket');
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_RESPONSES', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+      const cashBefore = globalPortfolio.getLiveState().cashUsd;
+
+      let next: IVenueExecutionResult | Error = { success: false, status: 'REJECTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'venue rejected test', latencyMs: 1 };
+      const fakeAdapter: IVenueAdapter = {
+        venue: 'polymarket',
+        getName: () => 'Fake Exchange',
+        getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async () => { if (next instanceof Error) throw next; return next; },
+        cancelOrder: async () => ({ success: true, message: 'ok' }),
+        getOrderStatus: async () => null,
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+      globalVenueRegistry.register(fakeAdapter);
+
+      const submitLive = (symbol: string) => globalExecutionEngine.submitOrder({
+        symbol, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', size: 10, price: 0.5,
+        clientOrderId: `resp-${symbol}-${Math.random()}`
+      });
+      const lastOrder = (symbol: string) => globalExecutionEngine.getOrders().filter(o => o.symbol === symbol).slice(-1)[0];
+
+      const rejectedSym = `POLY:TEST_REJECT_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      next = { success: false, status: 'REJECTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'venue rejected test', latencyMs: 1 };
+      const rejected = await submitLive(rejectedSym);
+      const rejectedOk = rejected.success === false && rejected.message.includes('[EXCHANGE_REJECTION]') && lastOrder(rejectedSym)?.status === 'REJECTED' && globalPortfolio.getPosition(rejectedSym) === undefined;
+
+      const timeoutSym = `POLY:TEST_TIMEOUT_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      next = { success: false, status: 'SUBMITTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: '[FAKE_UNCONFIRMED] timed out', latencyMs: 1 };
+      const unconfirmed = await submitLive(timeoutSym);
+      const unconfirmedOk = unconfirmed.success === false && unconfirmed.message.includes('[EXCHANGE_UNCONFIRMED]') && lastOrder(timeoutSym)?.status === 'PENDING' && globalPortfolio.getPosition(timeoutSym) === undefined;
+
+      const badFillSym = `POLY:TEST_BADFILL_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      next = { success: true, status: 'FILLED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'bad fill data', latencyMs: 1 };
+      const badFill = await submitLive(badFillSym);
+      const badFillOk = badFill.success === false && badFill.message.includes('[EXCHANGE_UNCONFIRMED]') && lastOrder(badFillSym)?.status === 'PENDING' && globalPortfolio.getPosition(badFillSym) === undefined;
+
+      const throwSym = `POLY:TEST_THROW_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      next = new Error('network dropped');
+      const thrown = await submitLive(throwSym);
+      const throwOk = thrown.success === false && thrown.message.includes('[EXCHANGE_UNCONFIRMED]') && lastOrder(throwSym)?.status === 'PENDING' && globalPortfolio.getPosition(throwSym) === undefined;
+
+      const cashUnchanged = globalPortfolio.getLiveState().cashUsd === cashBefore;
+      if (originalAdapter) globalVenueRegistry.register(originalAdapter);
+      globalOrchestrator.setMode('PAPER');
+      globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+
+      const passed = rejectedOk && unconfirmedOk && badFillOk && throwOk && cashUnchanged;
+      results.push({
+        category: 'Unit: Live Response Handling',
+        name: 'Rejected, Unconfirmed, and Malformed Exchange Responses',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Rejected/timeout/malformed live responses verified: rejected orders end REJECTED; timeouts, throws, and FILLED replies without fill data end PENDING with [EXCHANGE_UNCONFIRMED]; no position or cash change is recorded.'
+          : `Live response handling failed (rejected=${rejectedOk}, timeout=${unconfirmedOk}, badFill=${badFillOk}, throw=${throwOk}, cash=${cashUnchanged}).`
+      });
+    }
+
+    // UNIT TEST 29: Partial Fill Updates Portfolio for Filled Size Only
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const originalAdapter = globalVenueRegistry.getAdapter('polymarket');
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_PARTIAL', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const fakeAdapter: IVenueAdapter = {
+        venue: 'polymarket',
+        getName: () => 'Fake Exchange',
+        getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async () => ({ success: true, status: 'PARTIALLY_FILLED', filledSize: 2.5, avgFillPrice: 0.4, feeUsd: 0.01, message: 'partial fill test', latencyMs: 1 }),
+        cancelOrder: async () => ({ success: true, message: 'ok' }),
+        getOrderStatus: async () => null,
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+      globalVenueRegistry.register(fakeAdapter);
+
+      const symbol = `POLY:TEST_PARTIAL_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      const cashBefore = globalPortfolio.getLiveState().cashUsd;
+      const res = await globalExecutionEngine.submitOrder({
+        symbol, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', size: 10, price: 0.4,
+        clientOrderId: `partial-${Date.now()}`
+      });
+      const order = globalExecutionEngine.getOrders().filter(o => o.symbol === symbol).slice(-1)[0];
+      const position = globalPortfolio.getPosition(symbol);
+      const fillRecorded = globalExecutionEngine.getFills().some(f => f.symbol === symbol && f.size === 2.5 && f.price === 0.4);
+      const partialOk = res.success === true && res.message.includes('partially filled') &&
+        order?.status === 'PARTIALLY_FILLED' && order?.filledSize === 2.5 && order?.notionalUsd === 4 &&
+        position?.size === 2.5 && fillRecorded && Math.abs(globalPortfolio.getLiveState().cashUsd - (cashBefore - 0.01)) < 1e-6;
+
+      if (originalAdapter) globalVenueRegistry.register(originalAdapter);
+      globalOrchestrator.setMode('PAPER');
+      globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+
+      results.push({
+        category: 'Unit: Live Response Handling',
+        name: 'Partial Fill Books Only the Filled Size',
+        passed: partialOk,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: partialOk
+          ? 'Partial fill verified: a 2.5/10 fill records order PARTIALLY_FILLED, books position size 2.5, records one fill, and charges only the reported fee.'
+          : `Partial fill handling failed (order=${order?.status}, filled=${order?.filledSize}, position=${position?.size}, fill=${fillRecorded}).`
+      });
+    }
+
+    // UNIT TEST 30: Kalshi V2 Order Adapter Request and Response Handling
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevUrl = process.env.KALSHI_API_URL;
+      const prevKey = process.env.KALSHI_API_KEY;
+      const prevPem = process.env.KALSHI_RSA_PRIVATE_KEY;
+      const originalFetch = globalThis.fetch;
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      process.env.KALSHI_API_URL = 'https://external-api.demo.kalshi.co/trade-api/v2';
+      process.env.KALSHI_API_KEY = globalThis.crypto.randomUUID();
+      const keyPair = await globalThis.crypto.subtle.generateKey(
+        { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+        true,
+        ['sign', 'verify']
+      ) as CryptoKeyPair;
+      const pkcs8 = await globalThis.crypto.subtle.exportKey('pkcs8', keyPair.privateKey);
+      const pkcs8Base64 = btoa(String.fromCharCode(...new Uint8Array(pkcs8)));
+      process.env.KALSHI_RSA_PRIVATE_KEY = `-----BEGIN PRIVATE KEY-----\n${pkcs8Base64.match(/.{1,64}/g)!.join('\n')}\n-----END PRIVATE KEY-----`;
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_KALSHI_V2', 'test', 'test_user', 'LIVE');
+      }
+
+      const kalshi = new KalshiAdapter();
+      let mockStatus = 201;
+      let mockBody: any = {
+        order_id: 'kalshi-test-order', fill_count: '3.00', remaining_count: '7.00',
+        average_fill_price: '0.500000', average_fee_paid: '0.010000', ts_ms: 1
+      };
+      let lastUrl = '';
+      let lastBody: any = null;
+      let throwTimeout = false;
+      globalThis.fetch = (async (url: any, init?: any) => {
+        lastUrl = String(url);
+        lastBody = init?.body ? JSON.parse(init.body) : null;
+        if (throwTimeout) {
+          const err: any = new Error('timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return new Response(JSON.stringify(mockBody), { status: mockStatus, headers: { 'Content-Type': 'application/json' } });
+      }) as any;
+
+      const order = (sym = 'KALSHI:KXTEST-1'): IVenueOrderParams => ({
+        symbol: sym, venue: 'kalshi', direction: 'BUY', orderType: 'LIMIT', size: 10, price: 0.5,
+        clientOrderId: 'kalshi-v2-test', maxSlippageBps: 30
+      });
+
+      const partial = await kalshi.submitOrder(order());
+      const requestOk = lastUrl === 'https://external-api.demo.kalshi.co/trade-api/v2/portfolio/events/orders' &&
+        lastBody.ticker === 'KXTEST-1' && lastBody.side === 'bid' && lastBody.count === '10.00' && lastBody.price === '0.5000' &&
+        lastBody.time_in_force === 'good_till_canceled' && lastBody.self_trade_prevention_type === 'taker_at_cross' &&
+        lastBody.action === undefined && lastBody.yes_price === undefined;
+      const partialOk = partial.success === true && partial.status === 'PARTIALLY_FILLED' && partial.filledSize === 3 && partial.avgFillPrice === 0.5 && partial.feeUsd === 0.03;
+
+      mockStatus = 400;
+      mockBody = { error: { code: 'invalid_order', message: 'bad price' } };
+      const rejected = await kalshi.submitOrder(order());
+      const rejectedOk = rejected.success === false && rejected.status === 'REJECTED' && rejected.message.includes('invalid_order') && rejected.message.includes('HTTP 400');
+
+      throwTimeout = true;
+      const timeout = await kalshi.submitOrder(order());
+      const timeoutOk = timeout.success === false && timeout.status === 'SUBMITTED' && timeout.message.includes('[KALSHI_UNCONFIRMED]');
+
+      globalThis.fetch = originalFetch;
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+      if (prevUrl === undefined) delete process.env.KALSHI_API_URL;
+      else process.env.KALSHI_API_URL = prevUrl;
+      if (prevKey === undefined) delete process.env.KALSHI_API_KEY;
+      else process.env.KALSHI_API_KEY = prevKey;
+      if (prevPem === undefined) delete process.env.KALSHI_RSA_PRIVATE_KEY;
+      else process.env.KALSHI_RSA_PRIVATE_KEY = prevPem;
+
+      const passed = requestOk && partialOk && rejectedOk && timeoutOk;
+      results.push({
+        category: 'Unit: Kalshi V2 Adapter',
+        name: 'V2 Create Request Fields, Partial Fill, Rejection, and Timeout Parsing',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Kalshi V2 adapter verified: POST /portfolio/events/orders sends V2 fields, parses top-level fill_count/remaining_count/average_fill_price/average_fee_paid, rejects HTTP 400 safely, and marks timeouts unconfirmed.'
+          : `Kalshi V2 adapter test failed (request=${requestOk}, partial=${partialOk}, rejected=${rejectedOk}, timeout=${timeoutOk}).`
+      });
+    }
+
+    // UNIT TEST 31: Polymarket YES/NO Outcome Token Mapping and Signing
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const envKeys = ['POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_PASSPHRASE', 'POLYMARKET_PRIVATE_KEY', 'POLYMARKET_CLOB_API_URL'];
+      const prevEnv: Record<string, string | undefined> = {};
+      for (const k of envKeys) prevEnv[k] = process.env[k];
+      const originalFetch = globalThis.fetch;
+
+      const yesTokenA = '1111111111111111111111111111111111111111111111111111111111111111';
+      const noTokenA = '2222222222222222222222222222222222222222222222222222222222222222';
+      registerPolymarketTokens('outcome-pair-test', yesTokenA, noTokenA);
+      registerPolymarketTokens('outcome-yes-only-test', yesTokenA);
+      const mapYes = getPolymarketToken('POLY:outcome-pair-test') === yesTokenA && getPolymarketToken('POLY:outcome-pair-test', 'YES') === yesTokenA;
+      const mapNo = getPolymarketToken('POLY:outcome-pair-test', 'NO') === noTokenA;
+      const noFallback = getPolymarketToken('POLY:outcome-yes-only-test', 'NO') === null;
+      const numericToken = getPolymarketToken('POLY:987654321', 'NO') === '987654321';
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      process.env.POLYMARKET_API_KEY = 'test-key';
+      process.env.POLYMARKET_API_SECRET = 'dGVzdA==';
+      process.env.POLYMARKET_PASSPHRASE = 'test-passphrase';
+      process.env.POLYMARKET_PRIVATE_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_OUTCOME', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const slug = `outcome-e2e-${Date.now()}`;
+      const yesTokenB = '3333333333333333333333333333333333333333333333333333333333333333';
+      const noTokenB = '4444444444444444444444444444444444444444444444444444444444444444';
+      registerPolymarketTokens(slug, yesTokenB, noTokenB);
+      registerPolymarketTokens('outcome-yes-only-e2e', yesTokenB);
+
+      let lastOrderPayload: any = null;
+      let orderPosts = 0;
+      globalThis.fetch = (async (url: any, init?: any) => {
+        const u = String(url);
+        if (u.startsWith('https://gamma-api.polymarket.com')) {
+          return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.endsWith('/order') && init?.method === 'POST') {
+          orderPosts++;
+          lastOrderPayload = JSON.parse(String(init.body));
+          return new Response(JSON.stringify({
+            success: true, orderID: `poly-outcome-${orderPosts}`, status: 'MATCHED', takingAmount: '10', price: '0.5'
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('', { status: 404 });
+      }) as any;
+
+      const base = {
+        symbol: `POLY:${slug}`, venue: 'polymarket' as const, direction: 'BUY' as const,
+        orderType: 'LIMIT' as const, size: 10, price: 0.5
+      };
+      const noRes = await globalExecutionEngine.submitOrder({ ...base, outcome: 'NO', clientOrderId: `outcome-no-${Date.now()}` });
+      const noOrder = globalExecutionEngine.getOrders().filter(o => o.symbol === `POLY:${slug}` && o.outcome === 'NO').slice(-1)[0];
+      const noOk = noRes.success === true && lastOrderPayload?.order?.tokenId === noTokenB && noOrder?.outcome === 'NO';
+
+      const yesRes = await globalExecutionEngine.submitOrder({ ...base, outcome: 'YES', clientOrderId: `outcome-yes-${Date.now()}` });
+      const yesOrder = globalExecutionEngine.getOrders().filter(o => o.symbol === `POLY:${slug}` && o.outcome === 'YES').slice(-1)[0];
+      const yesOk = yesRes.success === true && lastOrderPayload?.order?.tokenId === yesTokenB && yesOrder?.outcome === 'YES';
+
+      const missingNoRes = await globalExecutionEngine.submitOrder({
+        ...base, symbol: 'POLY:outcome-yes-only-e2e', outcome: 'NO', clientOrderId: `outcome-missing-no-${Date.now()}`
+      });
+      const missingNoOrder = globalExecutionEngine.getOrders().filter(o => o.symbol === 'POLY:outcome-yes-only-e2e').slice(-1)[0];
+      const missingNoOk = missingNoRes.success === false && missingNoRes.message.includes('POLYMARKET_TOKEN_NOT_FOUND') &&
+        missingNoRes.message.includes('(NO outcome)') && missingNoOrder?.status === 'REJECTED' && orderPosts === 2;
+
+      globalThis.fetch = originalFetch;
+      globalOrchestrator.setMode('PAPER');
+      globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+      for (const k of envKeys) {
+        if (prevEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = prevEnv[k];
+      }
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+
+      const passed = mapYes && mapNo && noFallback && numericToken && noOk && yesOk && missingNoOk;
+      results.push({
+        category: 'Unit: Polymarket Outcomes',
+        name: 'YES and NO Outcome Token Mapping and Signing',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Polymarket outcome support verified: the token map stores YES and NO CLOB token IDs, engine orders with outcome YES or NO sign the matching tokenId, and a missing NO token fails clearly without falling back to YES.'
+          : `Polymarket outcome test failed (mapYes=${mapYes}, mapNo=${mapNo}, noFallback=${noFallback}, numeric=${numericToken}, no=${noOk}, yes=${yesOk}, missingNo=${missingNoOk}).`
+      });
+    }
+
+    // UNIT TEST 32: Opening and Closing a Polymarket NO Position Signs the NO Token
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const envKeys = ['POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_PASSPHRASE', 'POLYMARKET_PRIVATE_KEY', 'POLYMARKET_CLOB_API_URL'];
+      const prevEnv: Record<string, string | undefined> = {};
+      for (const k of envKeys) prevEnv[k] = process.env[k];
+      const originalFetch = globalThis.fetch;
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      process.env.POLYMARKET_API_KEY = 'test-key';
+      process.env.POLYMARKET_API_SECRET = 'dGVzdA==';
+      process.env.POLYMARKET_PASSPHRASE = 'test-passphrase';
+      process.env.POLYMARKET_PRIVATE_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_NO_CLOSE', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const slug = `outcome-close-no-${Date.now()}`;
+      const symbol = `POLY:${slug}`;
+      const yesToken = '5555555555555555555555555555555555555555555555555555555555555555';
+      const noToken = '6666666666666666666666666666666666666666666666666666666666666666';
+      registerPolymarketTokens(slug, yesToken, noToken);
+
+      const payloads: any[] = [];
+      globalThis.fetch = (async (url: any, init?: any) => {
+        const u = String(url);
+        if (u.startsWith('https://gamma-api.polymarket.com')) {
+          return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.endsWith('/order') && init?.method === 'POST') {
+          payloads.push(JSON.parse(String(init.body)));
+          return new Response(JSON.stringify({
+            success: true, orderID: `poly-close-${payloads.length}`, status: 'MATCHED', takingAmount: '10', price: '0.5'
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('', { status: 404 });
+      }) as any;
+
+      const openRes = await globalExecutionEngine.submitOrder({
+        symbol, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', outcome: 'NO',
+        size: 10, price: 0.5, clientOrderId: `no-open-${Date.now()}`
+      });
+      const openedNo = globalPortfolio.getPosition(symbol, 'NO');
+      const openOk = openRes.success === true && openedNo?.outcome === 'NO' && openedNo?.size === 10 &&
+        payloads.length === 1 && payloads[0]?.order?.tokenId === noToken && payloads[0]?.order?.side === 0;
+
+      // Open a YES position on the same market. It must stay separate from the NO position.
+      const openYesRes = await globalExecutionEngine.submitOrder({
+        symbol, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', outcome: 'YES',
+        size: 10, price: 0.5, clientOrderId: `yes-open-${Date.now()}`
+      });
+      const openedYes = globalPortfolio.getPosition(symbol, 'YES');
+      const separateOk = openYesRes.success === true && openedYes?.outcome === 'YES' && openedYes?.size === 10 &&
+        payloads.length === 2 && payloads[1]?.order?.tokenId === yesToken && globalPortfolio.getPositions().filter(p => p.symbol === symbol).length === 2;
+
+      // Close the NO position the way the UI and autopilot do: opposite direction, with its outcome.
+      const closeRes = await globalExecutionEngine.submitOrder({
+        symbol: symbol,
+        venue: openedNo!.venue,
+        direction: openedNo!.direction === 'LONG' ? 'SELL' : 'BUY',
+        orderType: 'MARKET',
+        outcome: openedNo!.outcome,
+        size: openedNo!.size,
+        price: 0.5,
+        clientOrderId: `no-close-${Date.now()}`
+      });
+      const closeOrder = globalExecutionEngine.getOrders().filter(o => o.clientOrderId.startsWith('no-close-')).slice(-1)[0];
+      const closedNo = globalPortfolio.getPosition(symbol, 'NO');
+      const remainingYes = globalPortfolio.getPosition(symbol, 'YES');
+      const closeOk = closeRes.success === true && closeOrder?.outcome === 'NO' && closedNo === undefined &&
+        remainingYes?.outcome === 'YES' && remainingYes?.size === 10 &&
+        payloads.length === 3 && payloads[2]?.order?.tokenId === noToken && payloads[2]?.order?.side === 1;
+
+      globalThis.fetch = originalFetch;
+      globalOrchestrator.setMode('PAPER');
+      globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+      for (const k of envKeys) {
+        if (prevEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = prevEnv[k];
+      }
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+
+      const passed = openOk && separateOk && closeOk;
+      results.push({
+        category: 'Unit: Polymarket Outcomes',
+        name: 'Open and Close a NO Position Signs the NO Token',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'NO position lifecycle verified: YES and NO positions on the same market stay separate; opening stores outcome NO and signs the NO token; closing NO signs the NO token (SELL side), removes only the NO position, and leaves the YES position open.'
+          : `NO position close test failed (open=${openOk}, separate=${separateOk}, close=${closeOk}, payloads=${payloads.length}).`
+      });
+    }
+
+    // UNIT TEST 33: Polymarket NO Prices in the Live Feed and Mark-to-Market
+    {
+      const start = performance.now();
+      const originalFetch = globalThis.fetch;
+      const feed = new LiveVenueFeedManager();
+      const slug = `no-price-feed-${Date.now()}`;
+      const yesToken = '5555555555555555555555555555555555555555555555555555555555555555';
+      const noToken = '6666666666666666666666666666666666666666666666666666666666666666';
+
+      try {
+        globalThis.fetch = (async (url: any) => {
+          if (String(url).startsWith('https://gamma-api.polymarket.com')) {
+            return new Response(JSON.stringify([{
+              title: 'NO Price Test Event',
+              category: 'Politics',
+              markets: [{
+                id: 'no-price-market',
+                slug,
+                question: 'Does the NO price load?',
+                groupItemTitle: 'NO_PRICE_TEST',
+                outcomePrices: JSON.stringify(['0.70', '0.30']),
+                clobTokenIds: JSON.stringify([yesToken, noToken]),
+                volume24hr: '1000',
+                liquidity: '5000'
+              }]
+            }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          return new Response('', { status: 404 });
+        }) as any;
+
+        await feed.fetchPolymarketGamma();
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+
+      const symbol = `POLY:${slug}`;
+      const yesQuote = feed.getLiveMarket(symbol, 'YES');
+      const noQuote = feed.getLiveMarket(symbol, 'NO');
+      const allQuotes = feed.getAllLiveMarkets().filter(m => m.symbol === symbol);
+      const feedOk = yesQuote?.lastPrice === 0.7 && noQuote?.lastPrice === 0.3 &&
+        yesQuote?.contractOutcome === 'YES' && noQuote?.contractOutcome === 'NO' &&
+        allQuotes.length === 2 && getPolymarketToken(symbol, 'NO') === noToken;
+
+      const portfolio = new PortfolioEngine(1000);
+      const baseOrder = {
+        id: 'MARK_NO_ORDER', clientOrderId: 'mark-no-order', symbol, venue: 'polymarket' as const,
+        direction: 'BUY' as const, orderType: 'LIMIT' as const, size: 100, price: 0.5, notionalUsd: 50,
+        filledSize: 0, avgFillPrice: 0, status: 'SUBMITTED' as const, algorithm: 'DIRECT' as const,
+        reduceOnly: false, postOnly: false, maxSlippageBps: 30, timestamp: Date.now(), updatedAt: Date.now(),
+        strategyId: 'test', feesPaidUsd: 0, slippageIncurredBps: 0, simulatedLatencyMs: 0
+      };
+      const makeFill = (outcome: 'YES' | 'NO'): IFill => ({
+        id: `MARK_FILL_${outcome}`, orderId: baseOrder.id, symbol, venue: 'polymarket',
+        price: 0.5, size: 100, feeUsd: 0, liquidity: 'TAKER', timestamp: Date.now()
+      });
+      portfolio.onFill(makeFill('YES'), { ...baseOrder, outcome: 'YES' });
+      portfolio.onFill(makeFill('NO'), { ...baseOrder, outcome: 'NO' });
+      if (yesQuote) portfolio.updateMarketPrice(yesQuote);
+      if (noQuote) portfolio.updateMarketPrice(noQuote);
+
+      const yesPos = portfolio.getPosition(symbol, 'YES');
+      const noPos = portfolio.getPosition(symbol, 'NO');
+      const markOk = yesPos?.currentPrice === 0.7 && noPos?.currentPrice === 0.3 &&
+        Math.abs((yesPos?.unrealizedPnl ?? 0) - 20) < 1e-6 &&
+        Math.abs((noPos?.unrealizedPnl ?? 0) + 20) < 1e-6;
+
+      const passed = feedOk && markOk;
+      results.push({
+        category: 'Unit: Polymarket Live Feed',
+        name: 'NO Outcome Price Loads and Marks the NO Position',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Polymarket live feed verified: Gamma YES and NO outcome prices load as separate quotes, and mark-to-market updates the YES and NO positions with their own prices.'
+          : `Polymarket NO feed test failed (feed=${feedOk}, mark=${markOk}, yes=${yesPos?.currentPrice}, no=${noPos?.currentPrice}).`
+      });
+    }
+
+    // UNIT TEST 34: Orchestrator LIVE Mode Marks YES and NO from Live Feed Before Harvest Checks
+    {
+      const start = performance.now();
+      const originalFetch = globalThis.fetch;
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const prevState = (globalOrchestrator as any).state;
+      const originalHarvest = globalAiTrader.evaluatePositionsForHarvest;
+      const originalEntry = globalAiTrader.evaluateSignalsForEntry;
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_ORCH_OUTCOME', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const slug = `orch-live-outcome-${Date.now()}`;
+      const symbol = `POLY:${slug}`;
+      const yesToken = '7777777777777777777777777777777777777777777777777777777777777777';
+      const noToken = '8888888888888888888888888888888888888888888888888888888888888888';
+
+      try {
+        globalThis.fetch = (async (url: any) => {
+          if (String(url).startsWith('https://gamma-api.polymarket.com')) {
+            return new Response(JSON.stringify([{
+              title: 'Orchestrator Live Outcome Test',
+              category: 'Politics',
+              markets: [{
+                id: 'orch-outcome-market',
+                slug,
+                question: 'Do both outcomes mark before harvest?',
+                groupItemTitle: 'ORCH_OUTCOME',
+                outcomePrices: JSON.stringify(['0.70', '0.30']),
+                clobTokenIds: JSON.stringify([yesToken, noToken]),
+                volume24hr: '1000',
+                liquidity: '5000'
+              }]
+            }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          return new Response('', { status: 404 });
+        }) as any;
+        await globalLiveVenueFeed.fetchPolymarketGamma();
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+
+      const baseOrder = {
+        id: 'ORCH_MARK_ORDER', clientOrderId: 'orch-mark-order', symbol, venue: 'polymarket' as const,
+        direction: 'BUY' as const, orderType: 'LIMIT' as const, size: 100, price: 0.5, notionalUsd: 50,
+        filledSize: 0, avgFillPrice: 0, status: 'SUBMITTED' as const, algorithm: 'DIRECT' as const,
+        reduceOnly: false, postOnly: false, maxSlippageBps: 30, timestamp: Date.now(), updatedAt: Date.now(),
+        strategyId: 'test', feesPaidUsd: 0, slippageIncurredBps: 0, simulatedLatencyMs: 0
+      };
+      const makeFill = (outcome: 'YES' | 'NO'): IFill => ({
+        id: `ORCH_MARK_FILL_${outcome}`, orderId: baseOrder.id, symbol, venue: 'polymarket',
+        price: 0.5, size: 100, feeUsd: 0, liquidity: 'TAKER', timestamp: Date.now()
+      });
+      globalPortfolio.onFill(makeFill('YES'), { ...baseOrder, outcome: 'YES' });
+      globalPortfolio.onFill(makeFill('NO'), { ...baseOrder, outcome: 'NO' });
+
+      const observed: { yes?: number; no?: number; yesPnl?: number; noPnl?: number } = {};
+      let harvestCalled = false;
+      (globalAiTrader as any).evaluatePositionsForHarvest = async () => {
+        harvestCalled = true;
+        const yesAtHarvest = globalPortfolio.getPosition(symbol, 'YES');
+        const noAtHarvest = globalPortfolio.getPosition(symbol, 'NO');
+        observed.yes = yesAtHarvest?.currentPrice;
+        observed.no = noAtHarvest?.currentPrice;
+        observed.yesPnl = yesAtHarvest?.unrealizedPnl;
+        observed.noPnl = noAtHarvest?.unrealizedPnl;
+      };
+      (globalAiTrader as any).evaluateSignalsForEntry = async () => {};
+
+      try {
+        (globalOrchestrator as any).state = 'RUNNING';
+        await globalOrchestrator.step();
+      } finally {
+        (globalAiTrader as any).evaluatePositionsForHarvest = originalHarvest;
+        (globalAiTrader as any).evaluateSignalsForEntry = originalEntry;
+        (globalOrchestrator as any).state = prevState;
+      }
+
+      const passed = harvestCalled && observed.yes === 0.7 && observed.no === 0.3 &&
+        Math.abs((observed.yesPnl ?? 0) - 20) < 1e-6 && Math.abs((observed.noPnl ?? 0) + 20) < 1e-6;
+
+      // Remove test positions and feed entries so later tests start clean.
+      const livePositions = (globalPortfolio as any).livePositions as Map<string, any> | undefined;
+      if (livePositions) {
+        livePositions.delete(`${symbol}:YES`);
+        livePositions.delete(`${symbol}:NO`);
+      }
+      const liveMarkets = (globalLiveVenueFeed as any).liveMarkets as Map<string, any> | undefined;
+      if (liveMarkets) {
+        liveMarkets.delete(`${symbol}:YES`);
+        liveMarkets.delete(`${symbol}:NO`);
+      }
+
+      globalOrchestrator.setMode('PAPER');
+      globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+      if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+      else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+
+      results.push({
+        category: 'Unit: Polymarket Live Feed',
+        name: 'Orchestrator LIVE Mode Marks YES and NO Before Harvest Checks',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Orchestrator LIVE mode verified: with stubbed live YES (0.70) and NO (0.30) quotes, both positions mark to +20 and -20 P&L before the harvest check runs.'
+          : `Orchestrator live mark test failed (harvestCalled=${harvestCalled}, yesAtHarvest=${observed.yes}, noAtHarvest=${observed.no}, yesPnl=${observed.yesPnl}, noPnl=${observed.noPnl}).`
       });
     }
 

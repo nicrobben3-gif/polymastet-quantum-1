@@ -154,12 +154,14 @@ export const AutonomousAiTraderView: React.FC<Props> = ({
       venue: pos.venue,
       direction: exitDirection,
       orderType: 'MARKET',
+      outcome: pos.outcome,
       size: pos.size,
       price: pos.currentPrice,
       strategyId: 'ai_manual_harvest',
       algorithm: 'DIRECT'
     });
-    showFeedback(`💰 Instantly harvested position on ${pos.symbol} at ${pos.unrealizedPnl >= 0 ? '+' : ''}$${pos.unrealizedPnl.toFixed(2)}.`, 'success');
+    const outcomeLabel = pos.venue === 'polymarket' ? ` (${pos.outcome === 'NO' ? 'NO' : 'YES'})` : '';
+    showFeedback(`💰 Instantly harvested position on ${pos.symbol}${outcomeLabel} at ${pos.unrealizedPnl >= 0 ? '+' : ''}$${pos.unrealizedPnl.toFixed(2)}.`, 'success');
   };
 
   // Run Compound Growth Simulator
@@ -791,7 +793,18 @@ export const AutonomousAiTraderView: React.FC<Props> = ({
                     <tr key={pos.id} className="hover:bg-[#131924] transition-colors">
                       <td className="py-3 px-3">
                         <span className="font-semibold text-white block">{pos.symbol}</span>
-                        <span className="text-[10px] text-[#64748b] uppercase">{pos.venue}</span>
+                        <span className="flex items-center gap-1.5 mt-0.5">
+                          <span className="text-[10px] text-[#64748b] uppercase">{pos.venue}</span>
+                          {pos.venue === 'polymarket' && (
+                            <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                              pos.outcome === 'NO'
+                                ? 'bg-rose-950/60 text-rose-400 border-rose-800/50'
+                                : 'bg-emerald-950/60 text-emerald-400 border-emerald-800/50'
+                            }`}>
+                              {pos.outcome === 'NO' ? 'NO' : 'YES'}
+                            </span>
+                          )}
+                        </span>
                       </td>
                       <td className="py-3 px-3">
                         <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -892,6 +905,15 @@ export const AutonomousAiTraderView: React.FC<Props> = ({
                           {log.type}
                         </span>
                         {log.symbol && <span className="font-semibold text-white">{log.symbol}</span>}
+                        {log.outcome && (
+                          <span className={`text-[9px] px-1.5 py-0.2 rounded font-bold border ${
+                            log.outcome === 'NO'
+                              ? 'bg-rose-950/60 text-rose-400 border-rose-800/50'
+                              : 'bg-emerald-950/60 text-emerald-400 border-emerald-800/50'
+                          }`}>
+                            {log.outcome}
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-[#cbd5e1] mt-0.5">{log.rationale}</p>
                     </div>

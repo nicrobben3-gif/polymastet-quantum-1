@@ -3,14 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { IOrder, IFill, OrderStatus, OrderType, ExecutionAlgorithm } from '../types/execution';
-import { ITradingSignal, SignalDirection } from '../types/signal';
+import { IOrder, IFill, OrderStatus, OrderType, ExecutionAlgorithm, PredictionOutcome } from '../types/execution';
+import { SignalDirection } from '../types/signal';
 import { IMarketData, VenueId } from '../types/market';
 import { globalPortfolio } from '../portfolio/portfolioEngine';
 import { globalRiskEngine } from '../risk/riskEngine';
 import { globalVenueRegistry } from './adapters/venueRegistry';
+import { IVenueExecutionResult } from './adapters/types';
 import { globalLogger } from '../observability/logger';
 import { globalDbPool } from '../db/dbPool';
+import { buildPreTradeRiskInputs } from './liveOrderSafety';
 
 export interface ISplitOrderRoute {
   venue: VenueId;
@@ -32,16 +34,21 @@ export class ExecutionEngine {
   private pendingSubmissions: Set<string> = new Set();
   private recentOrderHashes: Map<string, number> = new Map(); // Hash -> timestamp
 
-  constructor() {
-    this.liveTradingEnabled = typeof process !== 'undefined' && process.env?.LIVE_TRADING_ENABLED === 'true';
+  private isEnvLiveEnabled(): boolean {
+    return typeof process !== 'undefined' && process.env?.LIVE_TRADING_ENABLED === 'true';
   }
 
   public setLiveTradingEnabled(enabled: boolean) {
+    if (enabled && !this.isEnvLiveEnabled()) {
+      globalLogger.warn('[LIVE_TRADING_DISABLED] Live mode was not enabled because LIVE_TRADING_ENABLED is not "true".');
+      this.liveTradingEnabled = false;
+      return;
+    }
     this.liveTradingEnabled = enabled;
   }
 
   public isLiveMode(): boolean {
-    return this.liveTradingEnabled;
+    return this.liveTradingEnabled && this.isEnvLiveEnabled();
   }
 
   public getOrders(): IOrder[] {
@@ -111,6 +118,7 @@ export class ExecutionEngine {
     venue: VenueId;
     direction: SignalDirection;
     orderType: OrderType;
+    outcome?: PredictionOutcome;
     size: number;
     price?: number;
     stopPrice?: number;
@@ -120,14 +128,35 @@ export class ExecutionEngine {
     maxSlippageBps?: number;
     clientOrderId?: string;
   }): Promise<{ success: boolean; orderId?: string; message: string }> {
+    if (params.outcome !== undefined && params.outcome !== 'YES' && params.outcome !== 'NO') {
+      return {
+        success: false,
+        message: `[INVALID_ORDER] Outcome must be YES or NO.`
+      };
+    }
     const marketPrice = params.price || 1.0;
     const notionalUsd = params.size * marketPrice;
     const clientOrderId = params.clientOrderId || `CLI_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const outcome: PredictionOutcome | undefined = params.outcome || (params.venue === 'polymarket' ? 'YES' : undefined);
+
+    // Live order gate: any live intent requires LIVE_TRADING_ENABLED=true.
+    const envLiveEnabled = this.isEnvLiveEnabled();
+    const requestedLive = this.liveTradingEnabled
+      || globalPortfolio.getTradingMode() === 'LIVE'
+      || (typeof process !== 'undefined' && process.env?.TRADING_MODE === 'LIVE');
+    if (requestedLive && !envLiveEnabled) {
+      globalLogger.warn(`[LIVE_TRADING_DISABLED] Blocked order for ${params.symbol}: LIVE_TRADING_ENABLED is not "true".`);
+      return {
+        success: false,
+        message: `[LIVE_TRADING_DISABLED] Live orders are blocked because LIVE_TRADING_ENABLED is not set to "true" in the server environment. Set LIVE_TRADING_ENABLED=true and restart the server, or keep TRADING_MODE=PAPER.`
+      };
+    }
+    const isLive = requestedLive;
 
     // -------------------------------------------------------------------------
     // 1. IDEMPOTENCY & DUPLICATE SUBMISSION GUARD
     // -------------------------------------------------------------------------
-    const orderHash = `${params.symbol}_${params.venue}_${params.direction}_${params.size}_${marketPrice.toFixed(2)}`;
+    const orderHash = `${params.symbol}_${params.venue}_${params.direction}_${outcome || 'YES'}_${params.size}_${marketPrice.toFixed(2)}`;
     const lastSeen = this.recentOrderHashes.get(orderHash);
     const now = Date.now();
 
@@ -153,8 +182,20 @@ export class ExecutionEngine {
       // -----------------------------------------------------------------------
       // 2. QUADRUPLE SAFETY CHECK MATRIX
       // -----------------------------------------------------------------------
-      const isLive = this.liveTradingEnabled || globalPortfolio.getTradingMode() === 'LIVE';
-      const portfolioState = globalPortfolio.getState();
+      if (isLive && (!Number.isFinite(params.size) || params.size <= 0)) {
+        return {
+          success: false,
+          message: `[LIVE_ORDER_SAFETY_REJECTED] Order size must be a positive number.`
+        };
+      }
+      if (isLive && (params.price === undefined || !Number.isFinite(params.price) || params.price <= 0)) {
+        return {
+          success: false,
+          message: `[LIVE_ORDER_SAFETY_REJECTED] A positive order price is required before a live order can be signed.`
+        };
+      }
+
+      const portfolioState = isLive ? globalPortfolio.getLiveState() : globalPortfolio.getState();
 
       if (isLive) {
         if (portfolioState.cashUsd <= 0 || portfolioState.availableMarginUsd <= 0) {
@@ -194,46 +235,15 @@ export class ExecutionEngine {
       }
 
       // Safety Gate 3: Hard Pre-Trade Risk Engine
-      const pseudoSignal: ITradingSignal = {
-        id: `SIG_CHECK_${Date.now()}`,
+      const { signal: pseudoSignal, market: pseudoMarket } = buildPreTradeRiskInputs({
         symbol: params.symbol,
         venue: params.venue,
-        timestamp: Date.now(),
         direction: params.direction,
-        confidence: 0.85,
-        strategy: params.strategyId || 'manual_trade',
-        entryPrice: marketPrice,
-        stopLoss: params.stopPrice || (params.direction === 'BUY' ? marketPrice * 0.96 : marketPrice * 1.04),
-        takeProfit: params.takeProfitPrice || (params.direction === 'BUY' ? marketPrice * 1.08 : marketPrice * 0.92),
-        expectedValue: 10.0,
-        riskRewardRatio: 2.0,
-        liquidityUsd: 50000,
-        volatility: 0.015,
-        marketRegime: 'TRENDING_BULL',
-        signalExpiration: Date.now() + 60000,
-        historicalScore: 0.85,
-        regimeFit: 0.90,
-        executionQualityFactor: 0.90,
-        weightedScore: 0.88,
-        rationale: 'Pre-flight order risk validation'
-      };
-
-      const pseudoMarket: IMarketData = {
-        id: params.symbol,
-        symbol: params.symbol,
-        venue: params.venue,
-        assetType: 'prediction',
-        baseAsset: params.symbol,
-        quoteAsset: 'USDC',
-        bid: marketPrice * 0.998,
-        ask: marketPrice * 1.002,
-        lastPrice: marketPrice,
-        midPrice: marketPrice,
-        volume24h: 100000,
-        spreadBps: 20,
-        depthLiquidityUsd: 85000,
-        timestamp: Date.now()
-      };
+        price: marketPrice,
+        stopPrice: params.stopPrice,
+        takeProfitPrice: params.takeProfitPrice,
+        strategyId: params.strategyId
+      });
 
       const riskCheck = globalRiskEngine.evaluateTrade(
         pseudoSignal,
@@ -247,6 +257,21 @@ export class ExecutionEngine {
           success: false,
           message: `[QUADRUPLE_SAFETY_GATE_3_REJECTED] Pre-Trade Risk Engine: ${riskCheck.violations.join(', ')}`
         };
+      }
+
+      // Apply the risk engine's size cap to live orders before signing.
+      let effectiveSize = params.size;
+      let effectiveNotionalUsd = notionalUsd;
+      if (isLive && riskCheck.adjustedSizeUsd !== undefined && riskCheck.adjustedSizeUsd < effectiveNotionalUsd) {
+        effectiveNotionalUsd = Number(riskCheck.adjustedSizeUsd.toFixed(2));
+        effectiveSize = Number((effectiveNotionalUsd / marketPrice).toFixed(8));
+        if (!Number.isFinite(effectiveSize) || effectiveSize <= 0) {
+          return {
+            success: false,
+            message: `[QUADRUPLE_SAFETY_GATE_3_REJECTED] Pre-Trade Risk Engine: adjusted order size is too small.`
+          };
+        }
+        globalLogger.warn(`[LIVE_ORDER_RESIZED] Order resized from $${notionalUsd.toFixed(2)} to $${effectiveNotionalUsd.toFixed(2)} by risk limits.`);
       }
 
       // Safety Gate 4: Slippage Threshold
@@ -267,9 +292,10 @@ export class ExecutionEngine {
         venue: params.venue,
         direction: params.direction,
         orderType: params.orderType,
+        outcome,
         price: params.price,
-        size: params.size,
-        notionalUsd,
+        size: effectiveSize,
+        notionalUsd: effectiveNotionalUsd,
         filledSize: 0,
         avgFillPrice: 0,
         status: 'SUBMITTED',
@@ -299,7 +325,9 @@ export class ExecutionEngine {
         const adapter = globalVenueRegistry.getAdapter(params.venue);
         if (!adapter) {
           newOrder.status = 'REJECTED';
+          newOrder.updatedAt = Date.now();
           this.notifyOrder(newOrder);
+          await globalDbPool.recordOrder(newOrder);
           return {
             success: false,
             orderId,
@@ -310,8 +338,10 @@ export class ExecutionEngine {
         const creds = adapter.getCredentialsStatus();
         if (!creds.configured) {
           newOrder.status = 'REJECTED';
+          newOrder.updatedAt = Date.now();
           this.notifyOrder(newOrder);
-          const msg = `[LIVE_EXECUTION_BLOCKED] Missing authentic credentials for ${adapter.getName()} (${creds.missingVariables.join(', ')}). Live order rejected. Missing credentials cannot be simulated.`;
+          await globalDbPool.recordOrder(newOrder);
+          const msg = `[LIVE_EXECUTION_BLOCKED] Missing authentic credentials for ${adapter.getName()} (${creds.missingVariables.join(', ')}). Add these variables to the server environment and restart. Live order rejected; missing credentials cannot be simulated.`;
           globalLogger.error(msg);
           return {
             success: false,
@@ -320,66 +350,147 @@ export class ExecutionEngine {
           };
         }
 
-        // Dispatch to real exchange endpoint
-        const venueRes = await adapter.submitOrder({
-          symbol: params.symbol,
-          venue: params.venue,
-          direction: params.direction,
-          orderType: params.orderType,
-          size: params.size,
-          price: params.price,
-          stopPrice: params.stopPrice,
-          takeProfitPrice: params.takeProfitPrice,
-          clientOrderId,
-          maxSlippageBps: maxSlippage
-        });
-
-        if (!venueRes.success) {
-          newOrder.status = 'REJECTED';
+        // Dispatch to real exchange endpoint. If the adapter throws before a
+        // response, the exchange state is unknown: keep the order pending.
+        let venueRes: IVenueExecutionResult;
+        try {
+          venueRes = await adapter.submitOrder({
+            symbol: params.symbol,
+            venue: params.venue,
+            direction: params.direction,
+            orderType: params.orderType,
+            outcome,
+            size: effectiveSize,
+            price: params.price,
+            stopPrice: params.stopPrice,
+            takeProfitPrice: params.takeProfitPrice,
+            clientOrderId,
+            maxSlippageBps: maxSlippage
+          });
+        } catch (err: any) {
+          const msg = `[EXCHANGE_UNCONFIRMED] ${adapter.getName()} threw before a response: ${err?.message || String(err)}. Order left pending reconciliation.`;
+          newOrder.status = 'PENDING';
           newOrder.updatedAt = Date.now();
           this.notifyOrder(newOrder);
           await globalDbPool.recordOrder(newOrder);
-          return {
-            success: false,
-            orderId,
-            message: `[EXCHANGE_REJECTION] ${venueRes.message}`
-          };
+          globalLogger.error(msg);
+          return { success: false, orderId, message: msg };
         }
 
-        // Confirmed fill from real venue
-        if (venueRes.status === 'FILLED' || venueRes.status === 'PARTIALLY_FILLED') {
+        const rawStatus = venueRes.status;
+        const rawFilled = Number(venueRes.filledSize);
+        const rawPrice = Number(venueRes.avgFillPrice);
+        const rawFee = Number(venueRes.feeUsd);
+        const hasValidFill = Number.isFinite(rawFilled) && rawFilled > 0 && Number.isFinite(rawPrice) && rawPrice > 0;
+
+        const applyVenueFill = async (finalStatus: OrderStatus): Promise<number> => {
+          const filledSize = Math.min(rawFilled, effectiveSize);
+          const feeUsd = Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 0;
           const fill: IFill = {
             id: `FILL_${venueRes.venueOrderId || Date.now()}`,
             orderId: newOrder.id,
             symbol: newOrder.symbol,
             venue: newOrder.venue,
-            price: venueRes.avgFillPrice,
-            size: venueRes.filledSize,
-            feeUsd: venueRes.feeUsd,
+            price: rawPrice,
+            size: filledSize,
+            feeUsd,
             liquidity: 'TAKER',
             timestamp: Date.now()
           };
 
-          newOrder.filledSize = venueRes.filledSize;
-          newOrder.avgFillPrice = venueRes.avgFillPrice;
-          newOrder.status = venueRes.status;
-          newOrder.feesPaidUsd = venueRes.feeUsd;
+          newOrder.filledSize = filledSize;
+          newOrder.avgFillPrice = rawPrice;
+          newOrder.status = finalStatus;
+          newOrder.feesPaidUsd = feeUsd;
           newOrder.updatedAt = Date.now();
 
           this.fills.unshift(fill);
+          if (this.fills.length > 200) this.fills.pop();
+          await globalDbPool.recordFill(fill);
+          globalPortfolio.onFill(fill, newOrder);
           this.notifyOrder(newOrder);
           this.notifyFill(fill);
-
           await globalDbPool.recordOrder(newOrder);
-          await globalDbPool.recordFill(fill);
+          return filledSize;
+        };
 
-          globalPortfolio.onFill(fill, newOrder);
+        // Rejected or unconfirmed responses never touch the portfolio.
+        // `success: false` with status SUBMITTED means the request timed out or
+        // the connection dropped, so the order is left PENDING, not REJECTED.
+        if (!venueRes.success) {
+          const unconfirmed = rawStatus === 'SUBMITTED';
+          newOrder.status = unconfirmed
+            ? 'PENDING'
+            : rawStatus === 'EXPIRED'
+            ? 'EXPIRED'
+            : rawStatus === 'CANCELLED'
+            ? 'CANCELED'
+            : 'REJECTED';
+          newOrder.updatedAt = Date.now();
+          this.notifyOrder(newOrder);
+          await globalDbPool.recordOrder(newOrder);
+          const prefix = unconfirmed ? 'EXCHANGE_UNCONFIRMED' : 'EXCHANGE_REJECTION';
+          globalLogger.error(`[${prefix}] ${adapter.getName()} order ${clientOrderId}: ${venueRes.message}`);
+          return { success: false, orderId, message: `[${prefix}] ${venueRes.message}` };
         }
 
+        if (rawStatus === 'REJECTED') {
+          newOrder.status = 'REJECTED';
+          newOrder.updatedAt = Date.now();
+          this.notifyOrder(newOrder);
+          await globalDbPool.recordOrder(newOrder);
+          globalLogger.error(`[EXCHANGE_REJECTION] ${adapter.getName()} order ${clientOrderId}: ${venueRes.message}`);
+          return { success: false, orderId, message: `[EXCHANGE_REJECTION] ${venueRes.message}` };
+        }
+
+        if (rawStatus === 'CANCELLED' || rawStatus === 'EXPIRED') {
+          const terminalStatus: OrderStatus = rawStatus === 'CANCELLED' ? 'CANCELED' : 'EXPIRED';
+          if (hasValidFill) {
+            const filledSize = await applyVenueFill(terminalStatus);
+            return {
+              success: false,
+              orderId,
+              message: `[EXCHANGE_ORDER_${rawStatus}] ${adapter.getName()} order ended ${terminalStatus} after a partial fill of ${filledSize}/${effectiveSize}. ${venueRes.message}`
+            };
+          }
+          newOrder.status = terminalStatus;
+          newOrder.updatedAt = Date.now();
+          this.notifyOrder(newOrder);
+          await globalDbPool.recordOrder(newOrder);
+          return { success: false, orderId, message: `[EXCHANGE_ORDER_${rawStatus}] ${venueRes.message}` };
+        }
+
+        // Accepted order with no fill reported yet (resting order or pending confirmation).
+        if (rawStatus === 'SUBMITTED') {
+          newOrder.updatedAt = Date.now();
+          this.notifyOrder(newOrder);
+          await globalDbPool.recordOrder(newOrder);
+          return {
+            success: true,
+            orderId,
+            message: `Live order acknowledged on ${adapter.getName()} (awaiting fill): ${venueRes.message}`
+          };
+        }
+
+        // A fill status without a valid size or price must not update the portfolio.
+        if (!hasValidFill) {
+          const msg = `[EXCHANGE_UNCONFIRMED] ${adapter.getName()} reported ${rawStatus} without a valid fill size or price. Order left pending reconciliation.`;
+          newOrder.status = 'PENDING';
+          newOrder.updatedAt = Date.now();
+          this.notifyOrder(newOrder);
+          await globalDbPool.recordOrder(newOrder);
+          globalLogger.error(msg);
+          return { success: false, orderId, message: msg };
+        }
+
+        const finalStatus: OrderStatus = Math.min(rawFilled, effectiveSize) >= effectiveSize - 1e-9 ? 'FILLED' : 'PARTIALLY_FILLED';
+        const filledSize = await applyVenueFill(finalStatus);
         return {
           success: true,
           orderId,
-          message: `Live order confirmed on ${adapter.getName()}: ${venueRes.message}`
+          message: finalStatus === 'FILLED'
+            ? `Live order filled on ${adapter.getName()}: ${filledSize} @ $${rawPrice} (${venueRes.message})`
+            : `Live order partially filled on ${adapter.getName()}: ${filledSize}/${effectiveSize} @ $${rawPrice}. Portfolio updated for the filled size only. (${venueRes.message})`
         };
       } else {
         // PAPER MODE: Realistic Execution Fill Model

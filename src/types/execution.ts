@@ -27,6 +27,8 @@ export type OrderStatus =
 
 export type ExecutionAlgorithm = 'DIRECT' | 'TWAP' | 'VWAP' | 'SNIPER' | 'PASSIVE_MAKER';
 
+export type PredictionOutcome = 'YES' | 'NO';
+
 export interface IOrder {
   id: string;
   clientOrderId: string;
@@ -34,6 +36,7 @@ export interface IOrder {
   venue: VenueId;
   direction: SignalDirection;
   orderType: OrderType;
+  outcome?: PredictionOutcome;
   price?: number;
   size: number;
   notionalUsd: number;

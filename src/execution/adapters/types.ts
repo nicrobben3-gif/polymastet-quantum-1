@@ -5,13 +5,14 @@
 
 import { VenueId } from '../../types/market';
 import { SignalDirection } from '../../types/signal';
-import { OrderType } from '../../types/execution';
+import { OrderType, PredictionOutcome } from '../../types/execution';
 
 export interface IVenueOrderParams {
   symbol: string;
   venue: VenueId;
   direction: SignalDirection;
   orderType: OrderType;
+  outcome?: PredictionOutcome;
   size: number;
   price?: number;
   stopPrice?: number;

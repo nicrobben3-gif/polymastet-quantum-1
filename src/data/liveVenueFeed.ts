@@ -4,7 +4,13 @@
  */
 
 import { IMarketData, VenueId } from '../types/market';
+import { PredictionOutcome } from '../types/execution';
 import { globalLogger } from '../observability/logger';
+import { parseClobTokenIds, registerPolymarketTokens } from './polymarketTokenMap';
+
+function liveMarketKey(symbol: string, outcome: PredictionOutcome): string {
+  return `${symbol}:${outcome}`;
+}
 
 export interface ILiveVenueFeedStatus {
   venue: string;
@@ -40,8 +46,8 @@ export class LiveVenueFeedManager {
     return { ...this.polymarketStatus };
   }
 
-  public getLiveMarket(symbol: string): IMarketData | undefined {
-    return this.liveMarkets.get(symbol);
+  public getLiveMarket(symbol: string, outcome: PredictionOutcome = 'YES'): IMarketData | undefined {
+    return this.liveMarkets.get(liveMarketKey(symbol, outcome));
   }
 
   public getAllLiveMarkets(): IMarketData[] {
@@ -95,38 +101,66 @@ export class LiveVenueFeedManager {
 
             try {
               const prices = JSON.parse(m.outcomePrices);
-              const yesPrice = parseFloat(prices[0] || '0.50');
-              const clobId = m.clobTokenIds ? JSON.parse(m.clobTokenIds)[0] : m.id;
-              const symbol = `POLY:${m.slug || clobId.slice(0, 16)}`;
+              const yesRaw = parseFloat(prices[0] || '0.50');
+              const noRaw = parseFloat(prices[1]);
+              const yesPrice = Number.isFinite(yesRaw) ? Math.max(0.01, Math.min(0.99, yesRaw)) : 0.50;
+              const tokenIds = parseClobTokenIds(m.clobTokenIds);
+              const clobId = tokenIds[0] || m.id;
+              const slug = m.slug || String(clobId).slice(0, 16);
+              const symbol = `POLY:${slug}`;
 
-              const spreadAmount = Math.max(0.005, yesPrice * 0.01);
-              const bid = Number(Math.max(0.01, yesPrice - spreadAmount / 2).toFixed(3));
-              const ask = Number(Math.min(0.99, yesPrice + spreadAmount / 2).toFixed(3));
+              if (tokenIds.length > 0) {
+                // clobTokenIds order matches outcomes: [YES token, NO token].
+                registerPolymarketTokens(slug, tokenIds[0], tokenIds[1]);
+              }
 
-              const normalized: IMarketData = {
-                id: clobId,
-                symbol,
-                venue: 'polymarket',
-                assetType: 'prediction',
-                baseAsset: m.groupItemTitle || 'YES',
-                quoteAsset: 'USDC',
-                bid,
-                ask,
-                lastPrice: yesPrice,
-                midPrice: Number(((bid + ask) / 2).toFixed(3)),
-                volume24h: parseFloat(m.volume24hr || m.volume || '10000'),
-                spreadBps: Math.round(((ask - bid) / yesPrice) * 10000),
-                depthLiquidityUsd: parseFloat(m.liquidity || '50000'),
-                timestamp: Date.now(),
-                contractOutcome: 'YES',
-                eventTitle: ev.title || m.question,
-                category: ev.category || 'Politics'
+              const timestamp = Date.now();
+              const volume24h = parseFloat(m.volume24hr || m.volume || '10000');
+              const depthLiquidityUsd = parseFloat(m.liquidity || '50000');
+              const category = ev.category || 'Politics';
+              const eventTitle = ev.title || m.question;
+
+              const buildOutcomeMarket = (
+                outcome: PredictionOutcome,
+                outcomePrice: number,
+                outcomeId: string
+              ): IMarketData => {
+                const spreadAmount = Math.max(0.005, outcomePrice * 0.01);
+                const bid = Number(Math.max(0.01, outcomePrice - spreadAmount / 2).toFixed(3));
+                const ask = Number(Math.min(0.99, outcomePrice + spreadAmount / 2).toFixed(3));
+                return {
+                  id: outcomeId,
+                  symbol,
+                  venue: 'polymarket',
+                  assetType: 'prediction',
+                  baseAsset: m.groupItemTitle || outcome,
+                  quoteAsset: 'USDC',
+                  bid,
+                  ask,
+                  lastPrice: outcomePrice,
+                  midPrice: Number(((bid + ask) / 2).toFixed(3)),
+                  volume24h,
+                  spreadBps: Math.round(((ask - bid) / outcomePrice) * 10000),
+                  depthLiquidityUsd,
+                  timestamp,
+                  contractOutcome: outcome,
+                  eventTitle,
+                  category
+                };
               };
 
-              this.liveMarkets.set(symbol, normalized);
+              const yesMarket = buildOutcomeMarket('YES', yesPrice, clobId);
+              this.liveMarkets.set(liveMarketKey(symbol, 'YES'), yesMarket);
               count++;
+              for (const sub of this.subscribers) sub(yesMarket);
 
-              for (const sub of this.subscribers) sub(normalized);
+              if (noRaw >= 0 && noRaw <= 1) {
+                const noPrice = Math.max(0.01, Math.min(0.99, noRaw));
+                const noMarket = buildOutcomeMarket('NO', noPrice, tokenIds[1] || `${clobId}_NO`);
+                this.liveMarkets.set(liveMarketKey(symbol, 'NO'), noMarket);
+                count++;
+                for (const sub of this.subscribers) sub(noMarket);
+              }
             } catch {
               // Ignore malformed individual market payload
             }

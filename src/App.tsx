@@ -44,7 +44,8 @@ import {
   LogOut,
   Key,
   FileText,
-  Command
+  Command,
+  Waves
 } from 'lucide-react';
 
 import { globalOrchestrator, TradingMode } from './core/orchestrator';
@@ -82,9 +83,11 @@ import { globalSoundFX } from './audio/soundFX';
 import { UnrealizedFeeForecastWidget } from './components/UnrealizedFeeForecastWidget';
 import { AnimatedEquityCard } from './components/AnimatedEquityCard';
 import { SolanaSniperView } from './components/SolanaSniperView';
+import { KrakenMcpView } from './components/KrakenMcpView';
 import { PerformanceAttributionChart } from './components/PerformanceAttributionChart';
 import { RiskAlertFeedD3 } from './components/RiskAlertFeedD3';
 import { UserAccountModal } from './components/UserAccountModal';
+import { OrderTicketForm } from './components/OrderTicketForm';
 import { SystemHeartbeatPanel } from './components/SystemHeartbeatPanel';
 import { globalAuthManager, IUserProfile } from './auth/authManager';
 import { globalAiTrader } from './autopilot/aiTraderEngine';
@@ -167,6 +170,7 @@ type ActiveTab =
   | 'ai_compiler'
   | 'risk'
   | 'backtest'
+  | 'kraken_mcp'
   | 'terminal_tests';
 
 export default function App() {
@@ -420,6 +424,49 @@ export default function App() {
     setCompilerResult(res);
   };
 
+  // Secondary status indicators and tools. Shown in the Tools menu and directly in the phone Controls panel.
+  const headerToolsRows = (
+    <div className="flex flex-col gap-1.5 [&_button]:w-full">
+      <button
+        onClick={() => setIsSafetyModalOpen(true)}
+        className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
+        title="Open Institutional Quadruple Safety Checklist & Audit"
+      >
+        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+        <span>QUADRUPLE SAFETY:</span>
+        <span className="text-emerald-400 font-bold">ACTIVE</span>
+      </button>
+
+      <div className="flex items-center text-xs font-mono px-2.5 py-1.5 bg-[#131924] border border-[#232d3f] rounded">
+        <span className="text-[#64748b] mr-1.5">ENGINE:</span>
+        <span className={botStatus.state === 'RUNNING' ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+          {botStatus.state}
+        </span>
+      </div>
+
+      <NetworkStatusBadge />
+      <AudioMuteButton />
+
+      <button
+        onClick={() => setIsCommandPaletteOpen(true)}
+        className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+        title="Open Command Palette (Cmd+K / Ctrl+K)"
+      >
+        <Command className="w-3.5 h-3.5 text-indigo-400" />
+        <span className="text-[11px] font-bold">Cmd+K</span>
+      </button>
+
+      <button
+        onClick={() => setIsReportModalOpen(true)}
+        className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
+        title="Institutional Audit, CSV Export & Fee Distribution Ledger"
+      >
+        <FileText className="w-3.5 h-3.5 text-blue-400" />
+        <span className="text-[11px] font-bold">Export & Audit</span>
+      </button>
+    </div>
+  );
+
   return (
     <div className="min-h-screen bg-[#090b10] text-[#e2e8f0] flex flex-col antialiased selection:bg-blue-600/30">
       {/* 1. TOP INSTITUTIONAL STATUS BAR */}
@@ -489,7 +536,7 @@ export default function App() {
               if (botStatus.mode === 'PAPER') {
                 setIsLiveConfirmOpen(true);
               } else {
-                globalOrchestrator.setMode('PAPER', true);
+                globalOrchestrator.setMode('PAPER');
                 setTick(t => t + 1);
               }
             }}
@@ -500,7 +547,7 @@ export default function App() {
             <span className={botStatus.mode === 'LIVE' ? 'text-rose-400 font-bold' : 'text-amber-400 font-medium'}>
               {botStatus.mode}
             </span>
-            <span className="text-[10px] ml-1.5 text-[#64748b] hidden sm:inline">
+            <span className="text-[10px] ml-1.5 text-[#64748b] hidden 2xl:inline">
               ({botStatus.mode === 'LIVE' ? '$0 Start' : '$100k Sandbox'})
             </span>
           </button>
@@ -545,8 +592,8 @@ export default function App() {
             <span>{riskConfig.killSwitchActive ? 'KS ENGAGED' : 'Kill Switch'}</span>
           </button>
 
-          {/* Secondary status indicators and tools. Inline from 2xl they would push the cluster onto a second line, so they sit in one menu instead. */}
-          <div ref={headerToolsRef} className="relative hidden 2xl:block">
+          {/* Secondary status indicators and tools. They sit in one menu so the cluster stays on one line; phones list the rows in the Controls panel instead. */}
+          <div ref={headerToolsRef} className="relative hidden md:block">
             <button
               onClick={() => setIsHeaderToolsOpen((open) => !open)}
               aria-expanded={isHeaderToolsOpen}
@@ -564,47 +611,9 @@ export default function App() {
                 onClick={(e) => {
                   if ((e.target as HTMLElement).closest('button')) setIsHeaderToolsOpen(false);
                 }}
-                className="absolute right-0 top-full mt-2 z-50 flex w-64 flex-col gap-1.5 rounded-lg border border-[#1b2230] bg-[#0c0f17] p-2 shadow-xl"
+                className="absolute right-0 top-full mt-2 z-50 w-64 rounded-lg border border-[#1b2230] bg-[#0c0f17] p-2 shadow-xl"
               >
-                <button
-                  onClick={() => setIsSafetyModalOpen(true)}
-                  className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/60 rounded transition-colors cursor-pointer"
-                  title="Open Institutional Quadruple Safety Checklist & Audit"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>QUADRUPLE SAFETY:</span>
-                  <span className="text-emerald-400 font-bold">ACTIVE</span>
-                </button>
-
-                <div className="flex items-center text-xs font-mono px-2.5 py-1.5 bg-[#131924] border border-[#232d3f] rounded">
-                  <span className="text-[#64748b] mr-1.5">ENGINE:</span>
-                  <span className={botStatus.state === 'RUNNING' ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
-                    {botStatus.state}
-                  </span>
-                </div>
-
-                <div className="flex flex-col gap-1.5 [&_button]:w-full">
-                  <NetworkStatusBadge />
-                  <AudioMuteButton />
-                </div>
-
-                <button
-                  onClick={() => setIsCommandPaletteOpen(true)}
-                  className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-indigo-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
-                  title="Open Command Palette (Cmd+K / Ctrl+K)"
-                >
-                  <Command className="w-3.5 h-3.5 text-indigo-400" />
-                  <span className="text-[11px] font-bold">Cmd+K</span>
-                </button>
-
-                <button
-                  onClick={() => setIsReportModalOpen(true)}
-                  className="flex items-center gap-1.5 text-xs font-mono px-2.5 py-1.5 bg-[#101726] hover:bg-[#162136] border border-[#232d3f] hover:border-blue-500/50 text-[#94a3b8] hover:text-white rounded-lg transition-all cursor-pointer"
-                  title="Institutional Audit, CSV Export & Fee Distribution Ledger"
-                >
-                  <FileText className="w-3.5 h-3.5 text-blue-400" />
-                  <span className="text-[11px] font-bold">Export & Audit</span>
-                </button>
+                {headerToolsRows}
               </div>
             )}
           </div>
@@ -618,6 +627,9 @@ export default function App() {
             <ArrowDownToLine className="w-3.5 h-3.5" />
             <span>Deposit</span>
           </button>
+
+          {/* Phones have no Tools button, so the same rows sit inside the Controls panel. */}
+          <div className="w-full md:hidden">{headerToolsRows}</div>
 
           {/* User Account / Web3 Wallet / Login Pill */}
           <div className="flex items-center gap-1.5">
@@ -676,6 +688,7 @@ export default function App() {
           { id: 'ai_compiler', label: 'AI Strategy Compiler & Logical Hedge', icon: Cpu },
           { id: 'risk', label: 'Risk & System Settings', icon: Sliders },
           { id: 'backtest', label: 'Event Backtesting & Monte Carlo', icon: TrendingUp },
+          { id: 'kraken_mcp', label: 'Kraken MCP', icon: Waves },
           { id: 'terminal_tests', label: 'CLI & System Tests', icon: Terminal }
         ].map((tab) => {
           const Icon = tab.icon;
@@ -1030,7 +1043,18 @@ export default function App() {
                         <tr key={p.id} className="hover:bg-[#131924]/60 transition-colors">
                           <td className="py-2.5 px-4">
                             <span className="font-semibold text-white">{p.symbol}</span>
-                            <span className="block text-[10px] text-[#64748b] uppercase">{p.venue}</span>
+                            <span className="flex items-center gap-1.5 mt-0.5">
+                              <span className="text-[10px] text-[#64748b] uppercase">{p.venue}</span>
+                              {p.venue === 'polymarket' && (
+                                <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                  p.outcome === 'NO'
+                                    ? 'bg-rose-950/60 text-rose-400 border-rose-800/50'
+                                    : 'bg-emerald-950/60 text-emerald-400 border-emerald-800/50'
+                                }`}>
+                                  {p.outcome === 'NO' ? 'NO' : 'YES'}
+                                </span>
+                              )}
+                            </span>
                           </td>
                           <td className="py-2.5 px-4">
                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -1061,6 +1085,7 @@ export default function App() {
                                   venue: p.venue,
                                   direction: p.direction === 'LONG' ? 'SELL' : 'BUY',
                                   orderType: 'MARKET',
+                                  outcome: p.outcome,
                                   size: p.size,
                                   price: p.currentPrice
                                 });
@@ -1938,6 +1963,10 @@ export default function App() {
               </div>
             </div>
 
+            {markets.length > 0 && (
+              <OrderTicketForm key={selectedSymbol} markets={markets} selectedSymbol={selectedSymbol} />
+            )}
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* L2 Depth Ladder */}
               <div className="bg-[#10141e] border border-[#1b2230] p-4 rounded space-y-3">
@@ -2723,6 +2752,13 @@ export default function App() {
         )}
 
         {/* ======================================================== */}
+        {/* TAB: KRAKEN MCP BRIDGE (READ-ONLY LOCAL MCP SERVER)      */}
+        {/* ======================================================== */}
+        {activeTab === 'kraken_mcp' && (
+          <KrakenMcpView />
+        )}
+
+        {/* ======================================================== */}
         {/* TAB 10: CLI TERMINAL & COMPREHENSIVE TESTS              */}
         {/* ======================================================== */}
         {activeTab === 'terminal_tests' && (
@@ -2920,7 +2956,7 @@ export default function App() {
       <LiveModeConfirmationModal
         isOpen={isLiveConfirmOpen}
         onConfirm={() => {
-          globalOrchestrator.setMode('LIVE', true);
+          globalOrchestrator.setMode('LIVE');
           setIsLiveConfirmOpen(false);
           setTick(t => t + 1);
         }}

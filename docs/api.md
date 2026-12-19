@@ -14,7 +14,7 @@
 
 ### Orders & Execution
 - `GET /api/orders` - Active working orders, fills, cancel records.
-- `POST /api/orders` - Submit new order (passes through Hard Risk Engine).
+- `POST /api/orders` - Submit new order (passes through Hard Risk Engine). For Polymarket, set optional `outcome` to `YES` or `NO` (default `YES`).
 - `DELETE /api/orders/:id` - Cancel specific order.
 
 ### Strategies & Signals
