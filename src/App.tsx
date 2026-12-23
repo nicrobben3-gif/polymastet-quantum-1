@@ -45,7 +45,8 @@ import {
   Key,
   FileText,
   Command,
-  Waves
+  Waves,
+  ShieldAlert
 } from 'lucide-react';
 
 import { globalOrchestrator, TradingMode } from './core/orchestrator';
@@ -84,6 +85,7 @@ import { UnrealizedFeeForecastWidget } from './components/UnrealizedFeeForecastW
 import { AnimatedEquityCard } from './components/AnimatedEquityCard';
 import { SolanaSniperView } from './components/SolanaSniperView';
 import { KrakenMcpView } from './components/KrakenMcpView';
+import { OrderReviewView } from './components/OrderReviewView';
 import { PerformanceAttributionChart } from './components/PerformanceAttributionChart';
 import { RiskAlertFeedD3 } from './components/RiskAlertFeedD3';
 import { UserAccountModal } from './components/UserAccountModal';
@@ -171,6 +173,7 @@ type ActiveTab =
   | 'risk'
   | 'backtest'
   | 'kraken_mcp'
+  | 'order_review'
   | 'terminal_tests';
 
 export default function App() {
@@ -689,6 +692,7 @@ export default function App() {
           { id: 'risk', label: 'Risk & System Settings', icon: Sliders },
           { id: 'backtest', label: 'Event Backtesting & Monte Carlo', icon: TrendingUp },
           { id: 'kraken_mcp', label: 'Kraken MCP', icon: Waves },
+          { id: 'order_review', label: 'Order Review', icon: ShieldAlert },
           { id: 'terminal_tests', label: 'CLI & System Tests', icon: Terminal }
         ].map((tab) => {
           const Icon = tab.icon;
@@ -2756,6 +2760,13 @@ export default function App() {
         {/* ======================================================== */}
         {activeTab === 'kraken_mcp' && (
           <KrakenMcpView />
+        )}
+
+        {/* ======================================================== */}
+        {/* TAB: ORDERS FLAGGED FOR MANUAL REVIEW                    */}
+        {/* ======================================================== */}
+        {activeTab === 'order_review' && (
+          <OrderReviewView />
         )}
 
         {/* ======================================================== */}

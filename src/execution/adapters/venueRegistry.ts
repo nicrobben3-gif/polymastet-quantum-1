@@ -26,6 +26,10 @@ export class VenueRegistry {
     return this.adapters.get(venue);
   }
 
+  public getAllAdapters(): IVenueAdapter[] {
+    return Array.from(this.adapters.values());
+  }
+
   public getAllStatuses(): IVenueCredentialsStatus[] {
     return Array.from(this.adapters.values()).map(a => a.getCredentialsStatus());
   }

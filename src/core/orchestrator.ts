@@ -28,6 +28,7 @@ export class MasterOrchestrator {
   private tickCounter = 0;
   private logs: { timestamp: number; level: 'INFO' | 'WARN' | 'ERROR'; message: string }[] = [];
   private listeners: (() => void)[] = [];
+  private emergencyTask: Promise<void> | null = null;
 
   constructor() {
     this.log('INFO', 'Master Orchestrator initialized.');
@@ -42,7 +43,7 @@ export class MasterOrchestrator {
     globalRiskEngine.onRiskEvent((evt: IRiskEvent) => {
       this.log(evt.actionTaken === 'EMERGENCY_LIQUIDATE' ? 'ERROR' : 'WARN', `[RISK] ${evt.actionTaken}: ${evt.details}`);
       if (evt.actionTaken === 'EMERGENCY_LIQUIDATE') {
-        this.emergencyFlatten();
+        void this.runEmergencyShutdown();
       }
       this.notify();
     });
@@ -282,23 +283,59 @@ export class MasterOrchestrator {
     this.notify();
   }
 
-  public setKillSwitch(active: boolean) {
-    globalRiskEngine.setKillSwitch(active);
+  public setKillSwitch(active: boolean): Promise<void> {
     if (active) {
       this.state = 'EMERGENCY_HALT';
-      globalExecutionEngine.cancelAll();
-      this.emergencyFlatten();
-      this.log('ERROR', 'EMERGENCY KILL SWITCH ACTIVATED. Open orders canceled and positions liquidated.');
-    } else {
-      this.state = 'STOPPED';
-      this.log('INFO', 'Kill switch cleared. Bot in STOPPED state.');
+      globalRiskEngine.setKillSwitch(true);
+      this.log('ERROR', 'EMERGENCY KILL SWITCH ACTIVATED. Canceling working orders and closing positions...');
+      this.notify();
+      return this.runEmergencyShutdown();
     }
+    globalRiskEngine.setKillSwitch(false);
+    this.state = 'STOPPED';
+    this.log('INFO', 'Kill switch cleared. Bot in STOPPED state.');
     this.notify();
+    return Promise.resolve();
   }
 
-  public emergencyFlatten() {
-    const closed = globalPortfolio.emergencyFlattenAll();
-    this.log('WARN', `Emergency flattened ${closed.length} open positions to cash.`);
+  private runEmergencyShutdown(): Promise<void> {
+    if (this.emergencyTask) return this.emergencyTask;
+    let task: Promise<void>;
+    task = (async () => {
+      const cancel = await globalExecutionEngine.cancelAll();
+      for (const f of cancel.failed) {
+        this.log('ERROR', `[EMERGENCY_CANCEL_FAILED] ${f.venue} ${f.symbol} (order ${f.orderId}): ${f.message}`);
+      }
+      this.log('WARN', `Emergency order cancel finished: canceled=${cancel.canceled}, failed=${cancel.failed.length}.`);
+      await this.emergencyFlatten();
+    })().catch(err => {
+      this.log('ERROR', `Emergency shutdown error: ${err?.message || String(err)}`);
+    }).finally(() => {
+      if (this.emergencyTask === task) this.emergencyTask = null;
+    });
+    this.emergencyTask = task;
+    return task;
+  }
+
+  public async emergencyFlatten(): Promise<void> {
+    let liveClosed = 0;
+    let liveFailed = 0;
+    const livePositions = globalPortfolio.getLivePositions();
+    if (livePositions.length > 0) {
+      const summary = await globalExecutionEngine.closeLivePositions();
+      liveClosed = summary.closed;
+      liveFailed = summary.failed.length;
+      for (const f of summary.failed) {
+        this.log('ERROR', `[EMERGENCY_CLOSE_FAILED] ${f.venue} ${f.symbol}${f.outcome ? `:${f.outcome}` : ''}: ${f.message}`);
+      }
+    }
+
+    let paperClosed = 0;
+    if (globalPortfolio.getTradingMode() === 'PAPER') {
+      paperClosed = globalPortfolio.emergencyFlattenAll().length;
+    }
+
+    this.log('WARN', `Emergency flatten finished: live positions closed=${liveClosed}, live close failures=${liveFailed}, paper positions flattened=${paperClosed}.`);
     this.notify();
   }
 

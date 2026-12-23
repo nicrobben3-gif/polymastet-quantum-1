@@ -19,6 +19,7 @@ export interface IVenueOrderParams {
   takeProfitPrice?: number;
   clientOrderId: string;
   maxSlippageBps: number;
+  reduceOnly?: boolean;
 }
 
 export interface IVenueExecutionResult {
@@ -41,6 +42,20 @@ export interface IVenueCredentialsStatus {
   isTestnet: boolean;
 }
 
+export interface IVenuePositionSnapshot {
+  symbol: string;
+  outcome?: PredictionOutcome;
+  size: number;
+  entryPrice?: number;
+  currentPrice?: number;
+  direction?: 'LONG' | 'SHORT';
+}
+
+export interface IVenueReconciliationSnapshot {
+  positions: IVenuePositionSnapshot[];
+  cashUsd?: number;
+}
+
 export interface IVenueAdapter {
   venue: VenueId;
   getName(): string;
@@ -49,4 +64,5 @@ export interface IVenueAdapter {
   cancelOrder(venueOrderId: string, symbol: string): Promise<{ success: boolean; message: string }>;
   getOrderStatus(venueOrderId: string, symbol: string): Promise<IVenueExecutionResult | null>;
   ping(): Promise<{ alive: boolean; latencyMs: number }>;
+  getReconciliationSnapshot?(): Promise<IVenueReconciliationSnapshot | null>;
 }

@@ -4,7 +4,14 @@
  */
 
 import { VenueId } from '../../types/market';
-import { IVenueAdapter, IVenueOrderParams, IVenueExecutionResult, IVenueCredentialsStatus } from './types';
+import {
+  IVenueAdapter,
+  IVenueOrderParams,
+  IVenueExecutionResult,
+  IVenueCredentialsStatus,
+  IVenuePositionSnapshot,
+  IVenueReconciliationSnapshot
+} from './types';
 import { globalLogger } from '../../observability/logger';
 import {
   IPolyApiCreds,
@@ -12,12 +19,13 @@ import {
   buildPolySignedOrder,
   derivePolyAddress
 } from './polymarketSigner';
-import { resolvePolymarketTokenId } from '../../data/polymarketTokenMap';
+import { findPolymarketTokenMatch, resolvePolymarketTokenId } from '../../data/polymarketTokenMap';
 import { checkLiveOrderSafety } from '../liveOrderSafety';
 
 export class PolymarketClobAdapter implements IVenueAdapter {
   public readonly venue: VenueId = 'polymarket';
   private apiUrl: string;
+  private dataApiUrl: string;
   private apiKey: string | null = null;
   private apiSecret: string | null = null;
   private passphrase: string | null = null;
@@ -31,6 +39,7 @@ export class PolymarketClobAdapter implements IVenueAdapter {
 
   constructor() {
     this.apiUrl = ((typeof process !== 'undefined' && process.env?.POLYMARKET_CLOB_API_URL) || 'https://clob.polymarket.com').replace(/\/+$/, '');
+    this.dataApiUrl = ((typeof process !== 'undefined' && process.env?.POLYMARKET_DATA_API_URL) || 'https://data-api.polymarket.com').replace(/\/+$/, '');
     this.checkCredentials();
   }
 
@@ -304,6 +313,70 @@ export class PolymarketClobAdapter implements IVenueAdapter {
       return { success: res.ok, message: res.ok ? 'Order canceled on Polymarket' : `Cancel failed: ${res.statusText}` };
     } catch (err: any) {
       return { success: false, message: `Cancel exception: ${err.message}` };
+    }
+  }
+
+  public async getReconciliationSnapshot(): Promise<IVenueReconciliationSnapshot | null> {
+    this.checkCredentials();
+    if (!this.isConfigured) return null;
+    try {
+      const address = this.funderAddress || await derivePolyAddress(this.privateKey!);
+      const url = `${this.dataApiUrl}/v2/positions?user=${encodeURIComponent(address)}&limit=500`;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(6000)
+      });
+      if (!res.ok) {
+        globalLogger.warn(`[POLYMARKET_RECONCILE] Positions request failed: HTTP ${res.status}`);
+        return null;
+      }
+      const raw: any = await res.json().catch(() => null);
+      const rows: any[] = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : [];
+      const positions: IVenuePositionSnapshot[] = [];
+      for (const row of rows) {
+        const size = Number(row?.current_size ?? row?.size ?? 0);
+        if (!Number.isFinite(size) || size <= 0) continue;
+        const tokenId = String(row?.token_id ?? row?.asset ?? '').trim();
+        const match = tokenId ? findPolymarketTokenMatch(tokenId) : null;
+        const slug = typeof row?.slug === 'string' && row.slug
+          ? row.slug
+          : typeof row?.event_slug === 'string' && row.event_slug
+          ? row.event_slug
+          : '';
+        const symbol = slug ? `POLY:${slug}` : match?.symbol || (tokenId ? `POLY:${tokenId}` : '');
+        if (!symbol) continue;
+        const outcomeRaw = String(row?.outcome ?? '').toLowerCase();
+        const outcome = outcomeRaw === 'no' ? 'NO' : outcomeRaw === 'yes' ? 'YES' : (match?.outcome || 'YES');
+        const rawEntry = Number(row?.avg_price ?? row?.avgPrice);
+        const rawCurrent = Number(row?.current_price ?? row?.curPrice);
+        positions.push({
+          symbol,
+          outcome,
+          size,
+          entryPrice: Number.isFinite(rawEntry) && rawEntry > 0 ? rawEntry : undefined,
+          currentPrice: Number.isFinite(rawCurrent) && rawCurrent > 0 ? rawCurrent : undefined,
+          direction: 'LONG'
+        });
+      }
+
+      let cashUsd: number | undefined;
+      try {
+        const path = '/balance-allowance?asset_type=COLLATERAL';
+        const headers = { Accept: 'application/json', ...(await this.l2Headers('GET', path)) };
+        const balRes = await fetch(`${this.apiUrl}${path}`, { headers, signal: AbortSignal.timeout(5000) });
+        if (balRes.ok) {
+          const balData: any = await balRes.json().catch(() => ({}));
+          const rawBalance = Number(balData?.balance);
+          if (Number.isFinite(rawBalance) && rawBalance >= 0) {
+            cashUsd = Number((rawBalance / 1_000_000).toFixed(6));
+          }
+        }
+      } catch {}
+
+      return { positions, cashUsd };
+    } catch (err: any) {
+      globalLogger.warn(`[POLYMARKET_RECONCILE] ${err?.message || String(err)}`);
+      return null;
     }
   }
 

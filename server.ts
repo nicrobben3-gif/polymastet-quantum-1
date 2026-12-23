@@ -17,6 +17,9 @@ import { globalTelegramNotifier } from './src/observability/telegramAlerts';
 import { globalVenueRegistry } from './src/execution/adapters/venueRegistry';
 import { globalLiveVenueFeed } from './src/data/liveVenueFeed';
 import { globalKrakenMcp } from './src/kraken/krakenMcpClient';
+import { checkApiRequestAuth } from './src/auth/apiAuth';
+import { reconcileLivePortfolioWithVenues } from './src/portfolio/liveReconciliation';
+import { globalOrderReconciliationWorker } from './src/execution/orderReconciliationWorker';
 
 dotenv.config();
 
@@ -62,6 +65,18 @@ function apiRateLimiter(maxRequests: number, windowMs: number) {
     }
     next();
   };
+}
+
+// Server-side gate for sensitive POST endpoints. The browser login is not checked by the server.
+function requireApiToken(req: Request, res: Response, next: NextFunction) {
+  const auth = checkApiRequestAuth(req);
+  if (auth.allowed) return next();
+  globalLogger.warn(`[API_AUTH] Denied ${req.method} ${req.path}: ${auth.code}`);
+  return res.status(auth.status || 401).json({
+    success: false,
+    error: auth.code,
+    message: auth.message
+  });
 }
 
 // Security headers & Request tracking
@@ -161,12 +176,18 @@ app.get('/api/orders', (_req: Request, res: Response) => {
   res.json(globalExecutionEngine.getOrders());
 });
 
+app.post('/api/orders/:id/clear-manual-review', apiRateLimiter(20, 10000), requireApiToken, async (req: Request, res: Response) => {
+  const result = await globalExecutionEngine.clearManualReview(req.params.id);
+  if (result.success) return res.json(result);
+  return res.status(result.code === 'ORDER_NOT_FOUND' ? 404 : 409).json(result);
+});
+
 app.get('/api/audit', (_req: Request, res: Response) => {
   res.json(globalOrchestrator.runQuadrupleSafetyAudit());
 });
 
 // Trading endpoint with strict schema validation and rate limiting
-app.post('/api/orders', apiRateLimiter(20, 10000), async (req: Request, res: Response) => {
+app.post('/api/orders', apiRateLimiter(20, 10000), requireApiToken, async (req: Request, res: Response) => {
   try {
     const { symbol, venue, direction, orderType, outcome, size, price, stopPrice, takeProfitPrice, clientOrderId } = req.body;
     
@@ -214,12 +235,12 @@ app.post('/api/orders', apiRateLimiter(20, 10000), async (req: Request, res: Res
   }
 });
 
-app.post('/api/kill-switch', (req: Request, res: Response) => {
+app.post('/api/kill-switch', requireApiToken, async (req: Request, res: Response) => {
   const { active } = req.body;
   if (typeof active !== 'boolean') {
     return res.status(400).json({ success: false, message: 'Invalid payload: active must be boolean' });
   }
-  globalOrchestrator.setKillSwitch(active);
+  await globalOrchestrator.setKillSwitch(active);
   globalTelegramNotifier.sendAlert({
     level: active ? 'CRITICAL' : 'INFO',
     title: active ? 'Kill Switch Activated via API' : 'Kill Switch Deactivated via API',
@@ -249,7 +270,7 @@ app.get('/api/kraken/mcp/tools', async (_req: Request, res: Response) => {
   }
 });
 
-app.post('/api/kraken/mcp/call', apiRateLimiter(20, 10000), async (req: Request, res: Response) => {
+app.post('/api/kraken/mcp/call', apiRateLimiter(20, 10000), requireApiToken, async (req: Request, res: Response) => {
   const { name, arguments: args } = req.body || {};
   if (typeof name !== 'string' || !/^[a-z0-9_]{1,80}$/.test(name)) {
     return res.status(400).json({ success: false, message: 'Invalid tool name.' });
@@ -276,6 +297,10 @@ function validateEnvironmentContract() {
   const liveEnabled = process.env.LIVE_TRADING_ENABLED === 'true';
 
   globalLogger.info(`[STARTUP_AUDIT] Mode: ${mode} | Live Trading Enabled: ${liveEnabled}`);
+
+  if (!(process.env.API_AUTH_TOKEN || '').trim()) {
+    globalLogger.warn('[STARTUP_WARNING] API_AUTH_TOKEN is not set. POST /api/orders, POST /api/kill-switch, and POST /api/kraken/mcp/call are blocked with 503 until it is configured.');
+  }
 
   if (mode === 'LIVE' && !liveEnabled) {
     globalLogger.warn('[STARTUP_WARNING] TRADING_MODE=LIVE requires LIVE_TRADING_ENABLED=true. Live mode and live orders are blocked; server starts in PAPER mode.');
@@ -304,8 +329,26 @@ async function bootstrapServer() {
   validateEnvironmentContract();
   await globalDbPool.initialize();
 
-  // Start live public venue data feed
+  // Restore the saved live portfolio, then compare it with venue positions and balances.
+  const restoredLive = globalPortfolio.restoreLiveSnapshot(globalDbPool.getLivePortfolio());
+  if (restoredLive) {
+    globalLogger.info(`[STARTUP_RESTORE] Restored live portfolio snapshot: cash=$${restoredLive.restoredCashUsd.toFixed(2)}, positions=${restoredLive.restoredPositions}.`);
+  }
+  try {
+    await reconcileLivePortfolioWithVenues();
+  } catch (err: any) {
+    globalLogger.error(`[STARTUP_RECONCILIATION] Reconciliation failed; kept restored live state: ${err?.message || String(err)}`);
+  }
+
+  // Restore saved PENDING and unconfirmed orders so the worker can check them after restart.
+  const restoredOrders = globalExecutionEngine.restoreOrdersFromLedger(globalDbPool.getOrders());
+  if (restoredOrders.length > 0) {
+    globalLogger.info(`[STARTUP_RESTORE] Restored ${restoredOrders.length} pending or unconfirmed order(s) for reconciliation: ${restoredOrders.map(o => `${o.id} (${o.symbol}, ${o.status})`).join('; ')}`);
+  }
+
+  // Start live public venue data feed and pending-order reconciliation worker
   globalLiveVenueFeed.start(10000);
+  globalOrderReconciliationWorker.start(10000);
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -333,6 +376,7 @@ async function bootstrapServer() {
     globalLogger.info(`Received ${signal}. Starting graceful shutdown...`);
     globalOrchestrator.stop();
     globalLiveVenueFeed.stop();
+    globalOrderReconciliationWorker.stop();
     globalKrakenMcp.disconnect();
     server.close(() => {
       globalLogger.info('HTTP server closed. Exiting process safely.');

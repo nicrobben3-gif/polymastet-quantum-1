@@ -12,6 +12,7 @@ import { globalVenueRegistry } from './adapters/venueRegistry';
 import { IVenueExecutionResult } from './adapters/types';
 import { globalLogger } from '../observability/logger';
 import { globalDbPool } from '../db/dbPool';
+import { globalLiveVenueFeed } from '../data/liveVenueFeed';
 import { buildPreTradeRiskInputs } from './liveOrderSafety';
 
 export interface ISplitOrderRoute {
@@ -21,6 +22,31 @@ export interface ISplitOrderRoute {
   expectedPrice: number;
   expectedSlippageBps: number;
   estimatedFeeUsd: number;
+}
+
+export interface ICancelFailure {
+  orderId: string;
+  venue: VenueId;
+  symbol: string;
+  message: string;
+}
+
+export interface ICancelSummary {
+  canceled: number;
+  failed: ICancelFailure[];
+}
+
+export interface ICloseFailure {
+  symbol: string;
+  venue: VenueId;
+  outcome?: PredictionOutcome;
+  message: string;
+}
+
+export interface ICloseSummary {
+  closed: number;
+  failed: ICloseFailure[];
+  remaining: number;
 }
 
 export class ExecutionEngine {
@@ -57,6 +83,29 @@ export class ExecutionEngine {
 
   public getFills(): IFill[] {
     return [...this.fills];
+  }
+
+  /**
+   * Restores saved PENDING and unconfirmed orders from the ledger so the
+   * reconciliation worker can check them after a server restart. Terminal
+   * orders and IDs already in memory are skipped.
+   */
+  public restoreOrdersFromLedger(savedOrders: IOrder[]): IOrder[] {
+    const restored: IOrder[] = [];
+    const terminal: OrderStatus[] = ['FILLED', 'CANCELED', 'REJECTED', 'EXPIRED'];
+    for (const saved of savedOrders || []) {
+      if (!saved || typeof saved.id !== 'string' || !saved.id.trim()) continue;
+      if (!saved.symbol || !saved.venue) continue;
+      if (terminal.includes(saved.status)) continue;
+      if (saved.reconciliationPaused === true) continue;
+      if (saved.status !== 'PENDING' && saved.unconfirmed !== true) continue;
+      if (this.orders.has(saved.id)) continue;
+      const copy: IOrder = JSON.parse(JSON.stringify(saved));
+      this.orders.set(copy.id, copy);
+      this.notifyOrder(copy);
+      restored.push(copy);
+    }
+    return restored;
   }
 
   /**
@@ -299,6 +348,7 @@ export class ExecutionEngine {
         filledSize: 0,
         avgFillPrice: 0,
         status: 'SUBMITTED',
+        live: isLive,
         algorithm: params.algorithm || 'DIRECT',
         reduceOnly: false,
         postOnly: params.orderType === 'POST_ONLY',
@@ -370,11 +420,16 @@ export class ExecutionEngine {
         } catch (err: any) {
           const msg = `[EXCHANGE_UNCONFIRMED] ${adapter.getName()} threw before a response: ${err?.message || String(err)}. Order left pending reconciliation.`;
           newOrder.status = 'PENDING';
+          newOrder.unconfirmed = true;
+          newOrder.reconciliationAttempts = 0;
           newOrder.updatedAt = Date.now();
           this.notifyOrder(newOrder);
           await globalDbPool.recordOrder(newOrder);
           globalLogger.error(msg);
           return { success: false, orderId, message: msg };
+        }
+        if (venueRes.venueOrderId) {
+          newOrder.venueOrderId = venueRes.venueOrderId;
         }
 
         const rawStatus = venueRes.status;
@@ -401,6 +456,9 @@ export class ExecutionEngine {
           newOrder.filledSize = filledSize;
           newOrder.avgFillPrice = rawPrice;
           newOrder.status = finalStatus;
+          newOrder.unconfirmed = false;
+          newOrder.requiresManualReview = false;
+          newOrder.reconciliationNote = undefined;
           newOrder.feesPaidUsd = feeUsd;
           newOrder.updatedAt = Date.now();
 
@@ -426,6 +484,8 @@ export class ExecutionEngine {
             : rawStatus === 'CANCELLED'
             ? 'CANCELED'
             : 'REJECTED';
+          newOrder.unconfirmed = unconfirmed;
+          if (unconfirmed) newOrder.reconciliationAttempts = 0;
           newOrder.updatedAt = Date.now();
           this.notifyOrder(newOrder);
           await globalDbPool.recordOrder(newOrder);
@@ -462,6 +522,8 @@ export class ExecutionEngine {
 
         // Accepted order with no fill reported yet (resting order or pending confirmation).
         if (rawStatus === 'SUBMITTED') {
+          newOrder.unconfirmed = !venueRes.venueOrderId;
+          if (newOrder.unconfirmed) newOrder.reconciliationAttempts = 0;
           newOrder.updatedAt = Date.now();
           this.notifyOrder(newOrder);
           await globalDbPool.recordOrder(newOrder);
@@ -476,6 +538,8 @@ export class ExecutionEngine {
         if (!hasValidFill) {
           const msg = `[EXCHANGE_UNCONFIRMED] ${adapter.getName()} reported ${rawStatus} without a valid fill size or price. Order left pending reconciliation.`;
           newOrder.status = 'PENDING';
+          newOrder.unconfirmed = true;
+          newOrder.reconciliationAttempts = 0;
           newOrder.updatedAt = Date.now();
           this.notifyOrder(newOrder);
           await globalDbPool.recordOrder(newOrder);
@@ -550,18 +614,317 @@ export class ExecutionEngine {
     return true;
   }
 
-  public cancelAll(): number {
-    let count = 0;
-    for (const [_, order] of this.orders.entries()) {
-      if (order.status === 'SUBMITTED' || order.status === 'PENDING') {
+  /**
+   * Applies a venue reconciliation update to an order and persists it.
+   */
+  public async applyReconciledOrderState(order: IOrder, patch: Partial<IOrder>): Promise<void> {
+    Object.assign(order, patch, { updatedAt: Date.now(), lastReconciledAt: Date.now() });
+    this.notifyOrder(order);
+    await globalDbPool.recordOrder(order);
+  }
+
+  /**
+   * Clears the manual review flag and pauses auto-reconciliation for the order.
+   */
+  public async clearManualReview(orderId: string): Promise<{ success: boolean; code?: 'ORDER_NOT_FOUND' | 'NOT_FLAGGED'; message: string }> {
+    const order = this.orders.get(orderId);
+    if (!order) {
+      return { success: false, code: 'ORDER_NOT_FOUND', message: `Order ${orderId} was not found.` };
+    }
+    if (!order.requiresManualReview) {
+      return { success: false, code: 'NOT_FLAGGED', message: `Order ${orderId} is not flagged for manual review.` };
+    }
+    const priorNote = (order.reconciliationNote || '').trim();
+    const clearedNote = `${priorNote ? `${priorNote} ` : ''}[CLEARED_BY_OPERATOR ${new Date().toISOString()}]`;
+    await this.applyReconciledOrderState(order, {
+      requiresManualReview: false,
+      unconfirmed: false,
+      reconciliationPaused: true,
+      reconciliationNote: clearedNote
+    });
+    globalLogger.info(`[ORDER_RECONCILIATION] Manual review flag cleared by operator: ${order.venue} ${order.symbol} order=${order.id}.`);
+    return { success: true, message: `Manual review flag cleared for order ${orderId}. Auto-reconciliation is stopped for this order.` };
+  }
+
+  /**
+   * Books only the newly reported portion of a reconciled fill and updates
+   * the live or paper portfolio for that delta.
+   */
+  public async applyReconciledFill(order: IOrder, reportedFilledSize: number, reportedPrice: number, feeUsd: number): Promise<number> {
+    const targetFilled = Math.min(Math.max(0, Number(reportedFilledSize) || 0), order.size);
+    const delta = Math.max(0, targetFilled - order.filledSize);
+    if (delta <= 1e-9) return 0;
+    const fillPrice = Number(reportedPrice) > 0 ? Number(reportedPrice) : (order.price || 0);
+    if (!(fillPrice > 0)) return 0;
+
+    const fill: IFill = {
+      id: `FILL_RECON_${order.venueOrderId || order.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      orderId: order.id,
+      symbol: order.symbol,
+      venue: order.venue,
+      price: fillPrice,
+      size: delta,
+      feeUsd: Number.isFinite(feeUsd) && feeUsd >= 0 ? feeUsd : 0,
+      liquidity: 'TAKER',
+      timestamp: Date.now()
+    };
+
+    const priorFilled = order.filledSize;
+    order.filledSize = Number((priorFilled + delta).toFixed(8));
+    order.avgFillPrice = priorFilled > 0 && order.avgFillPrice > 0
+      ? Number(((priorFilled * order.avgFillPrice + delta * fillPrice) / order.filledSize).toFixed(8))
+      : fillPrice;
+    order.status = order.filledSize >= order.size - 1e-9 ? 'FILLED' : 'PARTIALLY_FILLED';
+    order.feesPaidUsd = Number((order.feesPaidUsd + fill.feeUsd).toFixed(4));
+    order.updatedAt = Date.now();
+
+    this.fills.unshift(fill);
+    if (this.fills.length > 200) this.fills.pop();
+    await globalDbPool.recordFill(fill);
+    globalPortfolio.onFill(fill, order, order.live ? 'LIVE' : undefined);
+    this.notifyOrder(order);
+    this.notifyFill(fill);
+    await globalDbPool.recordOrder(order);
+    return delta;
+  }
+
+  /**
+   * Cancels every working order. Paper orders are canceled locally. Live
+   * orders are canceled at the venue and stay open if the venue cancel fails.
+   */
+  public async cancelAll(): Promise<ICancelSummary> {
+    let canceled = 0;
+    const failed: ICancelFailure[] = [];
+    const working = Array.from(this.orders.values()).filter(order =>
+      order.status === 'SUBMITTED' || order.status === 'PENDING' || order.status === 'PARTIALLY_FILLED'
+    );
+
+    for (const order of working) {
+      const liveOrder = order.live ?? (this.isLiveMode() || globalPortfolio.getTradingMode() === 'LIVE');
+      if (!liveOrder) {
         order.status = 'CANCELED';
         order.updatedAt = Date.now();
         this.notifyOrder(order);
-        globalDbPool.recordOrder(order);
-        count++;
+        await globalDbPool.recordOrder(order);
+        canceled++;
+        continue;
+      }
+
+      const adapter = globalVenueRegistry.getAdapter(order.venue);
+      if (!adapter) {
+        failed.push({
+          orderId: order.id,
+          venue: order.venue,
+          symbol: order.symbol,
+          message: `No adapter registered for ${order.venue}; order was not canceled at the venue.`
+        });
+        continue;
+      }
+      if (!order.venueOrderId) {
+        failed.push({
+          orderId: order.id,
+          venue: order.venue,
+          symbol: order.symbol,
+          message: 'No venue order ID is stored; order cannot be canceled at the venue.'
+        });
+        continue;
+      }
+
+      try {
+        const res = await adapter.cancelOrder(order.venueOrderId, order.symbol);
+        if (res.success) {
+          order.status = 'CANCELED';
+          order.updatedAt = Date.now();
+          this.notifyOrder(order);
+          await globalDbPool.recordOrder(order);
+          canceled++;
+        } else {
+          failed.push({
+            orderId: order.id,
+            venue: order.venue,
+            symbol: order.symbol,
+            message: res.message || 'Venue cancel failed.'
+          });
+        }
+      } catch (err: any) {
+        failed.push({
+          orderId: order.id,
+          venue: order.venue,
+          symbol: order.symbol,
+          message: err?.message || String(err)
+        });
       }
     }
-    return count;
+
+    return { canceled, failed };
+  }
+
+  /**
+   * Emergency exit for live positions: sends a reduce-only order in the
+   * opposite direction for the full position size. A position is removed only
+   * after the venue confirms the fill. Failed or unconfirmed closes stay open.
+   */
+  public async closeLivePositions(): Promise<ICloseSummary> {
+    const positions = globalPortfolio.getLivePositions();
+    const failed: ICloseFailure[] = [];
+    let closed = 0;
+
+    for (const pos of positions) {
+      const size = Number(pos.size);
+      if (!Number.isFinite(size) || size <= 0) continue;
+
+      const adapter = globalVenueRegistry.getAdapter(pos.venue);
+      if (!adapter) {
+        failed.push({ symbol: pos.symbol, venue: pos.venue, outcome: pos.outcome, message: `No adapter registered for ${pos.venue}.` });
+        continue;
+      }
+
+      const direction: SignalDirection = pos.direction === 'LONG' ? 'SELL' : 'BUY';
+      const outcome: PredictionOutcome | undefined = pos.venue === 'polymarket'
+        ? (pos.outcome === 'NO' ? 'NO' : 'YES')
+        : pos.outcome;
+      const quote = globalLiveVenueFeed.getLiveMarket(pos.symbol, outcome ?? 'YES');
+      const rawPrice = direction === 'SELL' ? (quote?.bid ?? pos.currentPrice) : (quote?.ask ?? pos.currentPrice);
+      let price = Number(rawPrice);
+      if (!Number.isFinite(price) || price <= 0) {
+        failed.push({ symbol: pos.symbol, venue: pos.venue, outcome, message: `No valid exit price (${rawPrice}).` });
+        continue;
+      }
+      if (pos.venue === 'polymarket' || pos.venue === 'kalshi') {
+        price = Math.min(0.99, Math.max(0.01, price));
+      }
+
+      const now = Date.now();
+      const clientOrderId = `EMERG_${now}_${Math.floor(Math.random() * 10000)}`;
+      const closeOrder: IOrder = {
+        id: `ORD_${now}_${Math.floor(Math.random() * 1000)}`,
+        clientOrderId,
+        symbol: pos.symbol,
+        venue: pos.venue,
+        direction,
+        orderType: 'MARKET',
+        outcome,
+        price,
+        size,
+        notionalUsd: Number((size * price).toFixed(8)),
+        filledSize: 0,
+        avgFillPrice: 0,
+        status: 'SUBMITTED',
+        live: true,
+        algorithm: 'DIRECT',
+        reduceOnly: true,
+        postOnly: false,
+        maxSlippageBps: 50,
+        timestamp: now,
+        updatedAt: now,
+        strategyId: 'emergency_kill_switch',
+        feesPaidUsd: 0,
+        slippageIncurredBps: 0,
+        simulatedLatencyMs: 0
+      };
+      this.orders.set(closeOrder.id, closeOrder);
+      this.notifyOrder(closeOrder);
+      await globalDbPool.recordOrder(closeOrder);
+
+      let venueRes: IVenueExecutionResult;
+      try {
+        venueRes = await adapter.submitOrder({
+          symbol: pos.symbol,
+          venue: pos.venue,
+          direction,
+          orderType: 'MARKET',
+          outcome,
+          size,
+          price,
+          clientOrderId,
+          maxSlippageBps: 50,
+          reduceOnly: true
+        });
+      } catch (err: any) {
+        closeOrder.status = 'PENDING';
+        closeOrder.updatedAt = Date.now();
+        this.notifyOrder(closeOrder);
+        await globalDbPool.recordOrder(closeOrder);
+        failed.push({
+          symbol: pos.symbol,
+          venue: pos.venue,
+          outcome,
+          message: `[EXCHANGE_UNCONFIRMED] ${err?.message || String(err)}. Position kept open.`
+        });
+        continue;
+      }
+
+      if (venueRes.venueOrderId) {
+        closeOrder.venueOrderId = venueRes.venueOrderId;
+      }
+      const rawFilled = Number(venueRes.filledSize);
+      const rawFillPrice = Number(venueRes.avgFillPrice);
+      const rawFee = Number(venueRes.feeUsd);
+      const hasValidFill = Number.isFinite(rawFilled) && rawFilled > 0 && Number.isFinite(rawFillPrice) && rawFillPrice > 0;
+
+      if (!hasValidFill) {
+        const unconfirmed = venueRes.status === 'SUBMITTED';
+        closeOrder.status = unconfirmed
+          ? (venueRes.success ? 'SUBMITTED' : 'PENDING')
+          : venueRes.status === 'CANCELLED'
+          ? 'CANCELED'
+          : venueRes.status === 'EXPIRED'
+          ? 'EXPIRED'
+          : 'REJECTED';
+        closeOrder.updatedAt = Date.now();
+        this.notifyOrder(closeOrder);
+        await globalDbPool.recordOrder(closeOrder);
+        failed.push({
+          symbol: pos.symbol,
+          venue: pos.venue,
+          outcome,
+          message: venueRes.message || `Venue did not confirm a fill (${closeOrder.status}). Position kept open.`
+        });
+        continue;
+      }
+
+      const filledSize = Math.min(rawFilled, size);
+      const feeUsd = Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 0;
+      const finalStatus: OrderStatus = filledSize >= size - 1e-9 ? 'FILLED' : 'PARTIALLY_FILLED';
+      const fill: IFill = {
+        id: `FILL_EMERG_${venueRes.venueOrderId || Date.now()}`,
+        orderId: closeOrder.id,
+        symbol: pos.symbol,
+        venue: pos.venue,
+        price: rawFillPrice,
+        size: filledSize,
+        feeUsd,
+        liquidity: 'TAKER',
+        timestamp: Date.now()
+      };
+      closeOrder.filledSize = filledSize;
+      closeOrder.avgFillPrice = rawFillPrice;
+      closeOrder.status = finalStatus;
+      closeOrder.feesPaidUsd = feeUsd;
+      closeOrder.updatedAt = Date.now();
+
+      this.fills.unshift(fill);
+      if (this.fills.length > 200) this.fills.pop();
+      await globalDbPool.recordFill(fill);
+      globalPortfolio.onFill(fill, closeOrder, 'LIVE');
+      this.notifyOrder(closeOrder);
+      this.notifyFill(fill);
+      await globalDbPool.recordOrder(closeOrder);
+
+      const stillOpen = globalPortfolio.getLivePositions().some(p => p.id === pos.id);
+      if (stillOpen) {
+        failed.push({
+          symbol: pos.symbol,
+          venue: pos.venue,
+          outcome,
+          message: `Only ${filledSize}/${size} closed; remaining position kept open.`
+        });
+      } else {
+        closed++;
+      }
+    }
+
+    return { closed, failed, remaining: globalPortfolio.getLivePositions().length };
   }
 
   private notifyOrder(order: IOrder) {

@@ -47,6 +47,13 @@ export const KrakenMcpView: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
   const [pair, setPair] = useState('BTC/USD');
+  const [apiToken, setApiToken] = useState(() => {
+    try {
+      return sessionStorage.getItem('pm_api_auth_token') || '';
+    } catch {
+      return '';
+    }
+  });
   const [ticker, setTicker] = useState<ITickerRow | null>(null);
   const [tickerLoading, setTickerLoading] = useState(false);
   const [tickerError, setTickerError] = useState<string | null>(null);
@@ -81,12 +88,18 @@ export const KrakenMcpView: React.FC = () => {
   const loadTicker = async (targetPair?: string) => {
     const wanted = (targetPair ?? pair).trim().toUpperCase();
     if (!wanted) return;
+    const token = apiToken.trim();
+    if (!token) {
+      setTicker(null);
+      setTickerError('Enter the server API token to fetch live Kraken prices.');
+      return;
+    }
     setTickerLoading(true);
     setTickerError(null);
     try {
       const res = await fetch('/api/kraken/mcp/call', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': token },
         body: JSON.stringify({ name: 'kraken_ticker', arguments: { pairs: [wanted] } })
       });
       const json = await res.json();
@@ -125,7 +138,7 @@ export const KrakenMcpView: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (status?.connected) {
+    if (status?.connected && apiToken.trim()) {
       void loadTicker('BTC/USD');
     }
   }, [status?.connected]);
@@ -224,6 +237,21 @@ export const KrakenMcpView: React.FC = () => {
                 className="flex items-center gap-2"
               >
                 <input
+                  type="password"
+                  value={apiToken}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setApiToken(next);
+                    try {
+                      sessionStorage.setItem('pm_api_auth_token', next);
+                    } catch {}
+                  }}
+                  placeholder="API token"
+                  aria-label="Server API token"
+                  autoComplete="off"
+                  className="w-28 bg-[#0c0f17] border border-[#232d3f] rounded px-2 py-1 text-white text-xs focus:outline-none focus:border-cyan-500/60"
+                />
+                <input
                   list="kraken-mcp-pairs"
                   value={pair}
                   onChange={(e) => setPair(e.target.value)}
@@ -256,7 +284,11 @@ export const KrakenMcpView: React.FC = () => {
 
             {!ticker && !tickerError && (
               <p className="text-[#64748b] text-[11px]">
-                {status.connected ? 'Fetching live Kraken prices…' : 'Connect kraken-mcp to fetch live prices.'}
+                {!apiToken.trim()
+                  ? 'Enter the server API token to fetch live Kraken prices.'
+                  : status.connected
+                  ? 'Fetching live Kraken prices…'
+                  : 'Connect kraken-mcp to fetch live prices.'}
               </p>
             )}
 

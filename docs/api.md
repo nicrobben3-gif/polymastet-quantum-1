@@ -1,5 +1,7 @@
 # PolyMaster Quantum - REST & WebSocket API Reference
 
+Sensitive POST endpoints (`POST /api/orders`, `POST /api/orders/:id/clear-manual-review`, `POST /api/kill-switch`, `POST /api/kraken/mcp/call`) require a server API token. Send `Authorization: Bearer <API_AUTH_TOKEN>` or `X-API-Key: <API_AUTH_TOKEN>`. If `API_AUTH_TOKEN` is not set on the server, these endpoints return 503. Missing or wrong tokens return 401.
+
 ## 1. REST API Endpoints
 
 ### System & Health
@@ -16,6 +18,7 @@
 - `GET /api/orders` - Active working orders, fills, cancel records.
 - `POST /api/orders` - Submit new order (passes through Hard Risk Engine). For Polymarket, set optional `outcome` to `YES` or `NO` (default `YES`).
 - `DELETE /api/orders/:id` - Cancel specific order.
+- `POST /api/orders/:id/clear-manual-review` - Clear the manual review flag on an order after an operator has acted on it. The order stays in the ledger and auto-reconciliation is paused for it. Returns 404 if the order is not found and 409 if it is not flagged.
 
 ### Strategies & Signals
 - `GET /api/strategies` - Catalog of 16 strategies with status, weights, parameters, win rate, Sharpe.

@@ -104,8 +104,8 @@ PolyMaster Quantum enforces strict separation between **PAPER** and **LIVE** mod
 - **Slippage & Spread Cutoffs**: Blocks orders if spread exceeds 50 bps or slippage exceeds 30 bps.
 - **Liquidity Floor**: Minimum $15,000 USD depth in top 5 book levels.
 - **Pre-Signing Gate**: Before any live order is signed, the engine and the venue adapter check the live cash balance, kill switch, circuit breaker, max order size, and risk limits against the live portfolio container. A failed check returns `[LIVE_ORDER_SAFETY_REJECTED]` and the order is not signed.
-- **Live Response Handling**: Rejected orders never change the portfolio. Resting orders wait as `SUBMITTED` with no position. Partial fills update the portfolio for the filled size only. A timeout, dropped connection, or fill status without a valid size or price leaves the order `PENDING` with `[EXCHANGE_UNCONFIRMED]` for reconciliation.
-- **Emergency Kill Switch**: Instantly pauses entries, cancels working orders, and emergency flattens inventory.
+- **Live Response Handling**: Rejected orders never change the portfolio. Resting orders wait as `SUBMITTED` with no position. Partial fills update the portfolio for the filled size only. A timeout, dropped connection, or fill status without a valid size or price leaves the order `PENDING` with `[EXCHANGE_UNCONFIRMED]`. A background reconciliation worker checks `PENDING` and unconfirmed live orders with the venue, books confirmed fills, and marks orders it cannot resolve with `[MANUAL_REVIEW]` after 3 attempts or immediately when no venue order ID is stored. At startup the server restores saved `PENDING` and unconfirmed orders from the ledger so the worker can check them after a restart. Orders flagged for manual review appear in the **Order Review** tab with their review note. An operator can clear the flag with the server API token; this pauses auto-reconciliation for that order.
+- **Emergency Kill Switch**: Instantly pauses entries, cancels working live orders at the venue, and closes live positions with reduce-only orders in the opposite direction. Paper positions are flattened locally. A close that fails or stays unconfirmed leaves the position open in the app and logs the failure.
 - **Zero-Capital Guard**: Live accounts start strictly at $0.00; live order placement without deposited capital is rejected.
 - **Idempotency Guard**: Rejects duplicate identical order submissions within a 1500ms sliding window.
 
@@ -185,7 +185,7 @@ If a deployed version experiences unexpected exchange errors or regression:
    git checkout HEAD~1
    docker compose up -d --build
    ```
-3. State recovery: The durable WAL ledger (`./data/ledger.json`) automatically restores existing positions and orders upon boot.
+3. State recovery: The durable WAL ledger (`./data/ledger.json`) saves live positions, cash, and P&L. At boot the server restores that snapshot and reconciles live positions and balances with configured venue APIs. Unsupported or unreachable venues keep the restored positions visible.
 
 ---
 

@@ -59,6 +59,16 @@ export function registerPolymarketTokens(slug: string, yesTokenId?: string, noTo
   }
 }
 
+export function findPolymarketTokenMatch(tokenId: string): { symbol: string; outcome: PredictionOutcome } | null {
+  const wanted = tokenId.trim();
+  if (!wanted) return null;
+  for (const [slug, pair] of tokenMap.entries()) {
+    if (pair.yes === wanted) return { symbol: `POLY:${slug}`, outcome: 'YES' };
+    if (pair.no === wanted) return { symbol: `POLY:${slug}`, outcome: 'NO' };
+  }
+  return null;
+}
+
 export function getPolymarketToken(symbol: string, outcome?: PredictionOutcome): string | null {
   const raw = slugFor(symbol);
   // A plain numeric symbol is already a CLOB token ID for one outcome.

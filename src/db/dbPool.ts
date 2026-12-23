@@ -4,6 +4,14 @@
  */
 
 import { globalLogger } from '../observability/logger';
+import type { IPortfolioState, IPosition } from '../types/portfolio';
+
+export interface IPersistedLivePortfolio {
+  savedAt?: number;
+  initialCapital: number;
+  state: IPortfolioState;
+  positions: IPosition[];
+}
 
 export interface IDbConfig {
   connectionString?: string;
@@ -16,14 +24,15 @@ export interface IDbConfig {
 function getNodeModules(): { fs: any; path: any } | null {
   if (typeof window === 'undefined' && typeof process !== 'undefined' && Boolean(process.versions?.node)) {
     try {
-      const g = globalThis as any;
-      let nodeRequire = g.require;
-      if (!nodeRequire && typeof Function !== 'undefined') {
-        try {
-          const fn = new Function('return typeof require !== "undefined" ? require : null');
-          nodeRequire = fn();
-        } catch {}
+      // ESM servers (tsx, node) have no require in module scope. Use the Node builtin loader first.
+      const getBuiltin = (process as any).getBuiltinModule;
+      if (typeof getBuiltin === 'function') {
+        const fs = getBuiltin.call(process, 'node:fs');
+        const path = getBuiltin.call(process, 'node:path');
+        if (fs && path) return { fs, path };
       }
+      const g = globalThis as any;
+      const nodeRequire = g.require;
       if (typeof nodeRequire === 'function') {
         return {
           fs: nodeRequire('fs'),
@@ -47,12 +56,14 @@ export class DatabasePoolManager {
     positions: Map<string, any>;
     deposits: Map<string, any>;
     audit: any[];
+    livePortfolio: IPersistedLivePortfolio | null;
   } = {
     orders: new Map(),
     fills: new Map(),
     positions: new Map(),
     deposits: new Map(),
-    audit: []
+    audit: [],
+    livePortfolio: null
   };
 
   constructor() {
@@ -98,6 +109,9 @@ export class DatabasePoolManager {
           if (Array.isArray(data.audit)) {
             this.inMemoryLedger.audit = data.audit;
           }
+          if (data.livePortfolio && typeof data.livePortfolio === 'object') {
+            this.inMemoryLedger.livePortfolio = data.livePortfolio;
+          }
         }
       } catch {}
       return;
@@ -123,7 +137,10 @@ export class DatabasePoolManager {
           if (Array.isArray(data.audit)) {
             this.inMemoryLedger.audit = data.audit;
           }
-          globalLogger.info(`Restored durable ledger from ${this.walFilePath}: ${this.inMemoryLedger.orders.size} orders, ${this.inMemoryLedger.fills.size} fills.`);
+          if (data.livePortfolio && typeof data.livePortfolio === 'object') {
+            this.inMemoryLedger.livePortfolio = data.livePortfolio;
+          }
+          globalLogger.info(`Restored durable ledger from ${this.walFilePath}: ${this.inMemoryLedger.orders.size} orders, ${this.inMemoryLedger.fills.size} fills, ${this.inMemoryLedger.livePortfolio?.positions?.length ?? 0} live positions.`);
         }
       } catch (err: any) {
         globalLogger.warn(`Could not read WAL ledger from disk: ${err.message}`);
@@ -137,7 +154,8 @@ export class DatabasePoolManager {
       orders: Object.fromEntries(this.inMemoryLedger.orders.entries()),
       fills: Object.fromEntries(this.inMemoryLedger.fills.entries()),
       deposits: Object.fromEntries(this.inMemoryLedger.deposits.entries()),
-      audit: this.inMemoryLedger.audit.slice(0, 500)
+      audit: this.inMemoryLedger.audit.slice(0, 500),
+      livePortfolio: this.inMemoryLedger.livePortfolio
     };
 
     // 1. Browser Environment (localStorage)
@@ -190,6 +208,10 @@ export class DatabasePoolManager {
     return true;
   }
 
+  public getOrders(): any[] {
+    return Array.from(this.inMemoryLedger.orders.values()).map(o => JSON.parse(JSON.stringify(o)));
+  }
+
   public async recordFill(fill: any): Promise<boolean> {
     this.inMemoryLedger.fills.set(fill.id, { ...fill, createdAt: Date.now() });
     this.recordAudit('FILL_EXECUTED', 'INFO', 'ExecutionEngine', { fillId: fill.id, price: fill.price, size: fill.size });
@@ -202,6 +224,29 @@ export class DatabasePoolManager {
     this.recordAudit('DEPOSIT_CONFIRMED', 'INFO', 'Treasury', { amountUsd: deposit.amountUsd, asset: deposit.asset });
     this.flushToStorage();
     return true;
+  }
+
+  public async recordLivePortfolio(snapshot: IPersistedLivePortfolio | null): Promise<boolean> {
+    if (!snapshot) {
+      this.inMemoryLedger.livePortfolio = null;
+      this.flushToStorage();
+      return true;
+    }
+    this.inMemoryLedger.livePortfolio = {
+      ...JSON.parse(JSON.stringify(snapshot)),
+      savedAt: Date.now()
+    };
+    this.recordAudit('LIVE_PORTFOLIO_SAVED', 'INFO', 'PortfolioEngine', {
+      cashUsd: snapshot.state?.cashUsd,
+      positions: snapshot.positions?.length ?? 0
+    });
+    this.flushToStorage();
+    return true;
+  }
+
+  public getLivePortfolio(): IPersistedLivePortfolio | null {
+    if (!this.inMemoryLedger.livePortfolio) return null;
+    return JSON.parse(JSON.stringify(this.inMemoryLedger.livePortfolio));
   }
 
   public recordAudit(eventType: string, severity: 'INFO' | 'WARN' | 'ERROR', component: string, payload: any) {
@@ -221,12 +266,13 @@ export class DatabasePoolManager {
     return this.inMemoryLedger.audit.slice(0, limit);
   }
 
-  public getHealth(): { healthy: boolean; mode: string; storedOrders: number; storedFills: number; walPath: string } {
+  public getHealth(): { healthy: boolean; mode: string; storedOrders: number; storedFills: number; storedLivePositions: number; walPath: string } {
     return {
       healthy: this.isConnected,
       mode: this.connectionString ? 'POSTGRES' : 'DURABLE_WAL',
       storedOrders: this.inMemoryLedger.orders.size,
       storedFills: this.inMemoryLedger.fills.size,
+      storedLivePositions: this.inMemoryLedger.livePortfolio?.positions?.length ?? 0,
       walPath: this.walFilePath
     };
   }

@@ -102,6 +102,11 @@ export function checkLiveOrderSafety(order: IVenueOrderParams): ILiveOrderSafety
     return reject('A positive order price is required before a live order can be signed.');
   }
 
+  // Emergency exits must not be blocked by entry limits or the kill switch.
+  if (order.reduceOnly) {
+    return { allowed: true, message: 'LIVE_ORDER_SAFETY_REDUCE_ONLY: Emergency reduce-only order allowed.' };
+  }
+
   const notionalUsd = Number((order.size * price).toFixed(8));
   if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) {
     return reject('Order notional is invalid.');

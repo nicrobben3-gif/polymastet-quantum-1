@@ -4,7 +4,14 @@
  */
 
 import { VenueId } from '../../types/market';
-import { IVenueAdapter, IVenueOrderParams, IVenueExecutionResult, IVenueCredentialsStatus } from './types';
+import {
+  IVenueAdapter,
+  IVenueOrderParams,
+  IVenueExecutionResult,
+  IVenueCredentialsStatus,
+  IVenuePositionSnapshot,
+  IVenueReconciliationSnapshot
+} from './types';
 import { globalLogger } from '../../observability/logger';
 import { kalshiAuthHeaders } from './kalshiSigner';
 import { checkLiveOrderSafety } from '../liveOrderSafety';
@@ -303,6 +310,71 @@ export class KalshiAdapter implements IVenueAdapter {
       return { success: true, message: 'Order canceled on Kalshi (V2).' };
     } catch (err: any) {
       return { success: false, message: `Kalshi cancel error: ${err?.message || String(err)}` };
+    }
+  }
+
+  public async getReconciliationSnapshot(): Promise<IVenueReconciliationSnapshot | null> {
+    this.checkCredentials();
+    if (!this.isConfigured) return null;
+    try {
+      const positionsUrl = `${this.apiUrl}/portfolio/positions?limit=500`;
+      const posRes = await fetch(positionsUrl, {
+        headers: await this.signedHeaders('GET', positionsUrl),
+        signal: AbortSignal.timeout(6000)
+      });
+      if (!posRes.ok) {
+        globalLogger.warn(`[KALSHI_RECONCILE] Positions request failed: HTTP ${posRes.status}`);
+        return null;
+      }
+      const data: any = await posRes.json().catch(() => ({}));
+      const rows: any[] = Array.isArray(data?.market_positions)
+        ? data.market_positions
+        : Array.isArray(data?.positions)
+        ? data.positions
+        : [];
+      const positions: IVenuePositionSnapshot[] = [];
+      for (const row of rows) {
+        const netPosition = Number(row?.position ?? row?.net_position ?? 0);
+        if (!Number.isFinite(netPosition) || netPosition === 0) continue;
+        const ticker = String(row?.ticker ?? row?.market_ticker ?? '').trim();
+        if (!ticker) continue;
+        const explicitAvg = Number(row?.average_price ?? row?.avg_price ?? 0);
+        const totalTraded = Number(row?.total_traded ?? 0);
+        const totalTradedDollars = Number(row?.total_traded_dollars ?? 0);
+        const impliedAvg = totalTraded > 0 && totalTradedDollars > 0 ? totalTradedDollars / totalTraded : 0;
+        const entryPrice = Number.isFinite(explicitAvg) && explicitAvg > 0
+          ? (explicitAvg > 1 ? explicitAvg / 100 : explicitAvg)
+          : Number.isFinite(impliedAvg) && impliedAvg > 0
+          ? impliedAvg
+          : undefined;
+        positions.push({
+          symbol: `KALSHI:${ticker}`,
+          size: Math.abs(netPosition),
+          direction: netPosition > 0 ? 'LONG' : 'SHORT',
+          entryPrice
+        });
+      }
+
+      let cashUsd: number | undefined;
+      try {
+        const balanceUrl = `${this.apiUrl}/portfolio/balance`;
+        const balRes = await fetch(balanceUrl, {
+          headers: await this.signedHeaders('GET', balanceUrl),
+          signal: AbortSignal.timeout(5000)
+        });
+        if (balRes.ok) {
+          const balData: any = await balRes.json().catch(() => ({}));
+          const rawBalance = Number(balData?.balance);
+          if (Number.isFinite(rawBalance) && rawBalance >= 0) {
+            cashUsd = Number((rawBalance / 100).toFixed(2));
+          }
+        }
+      } catch {}
+
+      return { positions, cashUsd };
+    } catch (err: any) {
+      globalLogger.warn(`[KALSHI_RECONCILE] ${err?.message || String(err)}`);
+      return null;
     }
   }
 

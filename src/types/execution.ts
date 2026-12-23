@@ -43,6 +43,14 @@ export interface IOrder {
   filledSize: number;
   avgFillPrice: number;
   status: OrderStatus;
+  venueOrderId?: string;
+  live?: boolean;
+  unconfirmed?: boolean;
+  requiresManualReview?: boolean;
+  reconciliationPaused?: boolean;
+  reconciliationAttempts?: number;
+  lastReconciledAt?: number;
+  reconciliationNote?: string;
   algorithm: ExecutionAlgorithm;
   reduceOnly: boolean;
   postOnly: boolean;

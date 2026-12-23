@@ -7,10 +7,11 @@ import { IDepositReceipt, IPortfolioState, IPosition, ITreasuryFeeConfig, ITreas
 import { IFill, IOrder, PredictionOutcome } from '../types/execution';
 import { IMarketData, VenueId } from '../types/market';
 import { globalProfitSplitterEngine } from '../core/profitSplitterEngine';
+import { globalDbPool } from '../db/dbPool';
 
 export type PortfolioTradingMode = 'PAPER' | 'LIVE';
 
-function positionKey(symbol: string, venue: VenueId, outcome?: PredictionOutcome): string {
+export function positionKey(symbol: string, venue: VenueId, outcome?: PredictionOutcome): string {
   if (venue !== 'polymarket') return symbol;
   return `${symbol}:${outcome === 'NO' ? 'NO' : 'YES'}`;
 }
@@ -145,6 +146,102 @@ export class PortfolioEngine {
     return Array.from(this.currentPositions.values());
   }
 
+  public getLivePositions(): IPosition[] {
+    return Array.from(this.livePositions.values());
+  }
+
+  public getLiveSnapshot(): { initialCapital: number; state: IPortfolioState; positions: IPosition[] } {
+    return {
+      initialCapital: this.liveInitialCapital,
+      state: JSON.parse(JSON.stringify(this.liveState)),
+      positions: JSON.parse(JSON.stringify(Array.from(this.livePositions.values())))
+    };
+  }
+
+  private persistLiveState(): void {
+    try {
+      void globalDbPool.recordLivePortfolio(this.getLiveSnapshot());
+    } catch {}
+  }
+
+  public restoreLiveSnapshot(snapshot: any): { restoredPositions: number; restoredCashUsd: number } | null {
+    if (!snapshot || typeof snapshot !== 'object') return null;
+    const initialCapital = Number.isFinite(Number(snapshot.initialCapital)) ? Number(snapshot.initialCapital) : 0;
+    const base = createInitialPortfolioState(initialCapital);
+    const savedState = snapshot.state && typeof snapshot.state === 'object' ? snapshot.state : {};
+    this.liveInitialCapital = initialCapital;
+    this.liveState = {
+      ...base,
+      ...savedState,
+      venueExposurePct: { ...base.venueExposurePct, ...(savedState.venueExposurePct || {}) },
+      strategyExposurePct: { ...(savedState.strategyExposurePct || {}) }
+    };
+    this.livePositions.clear();
+    if (Array.isArray(snapshot.positions)) {
+      for (const raw of snapshot.positions) {
+        if (!raw || typeof raw.symbol !== 'string' || !raw.venue) continue;
+        const size = Number(raw.size);
+        if (!Number.isFinite(size) || size <= 0) continue;
+        const outcome: PredictionOutcome | undefined = raw.venue === 'polymarket'
+          ? (raw.outcome === 'NO' ? 'NO' : 'YES')
+          : raw.outcome;
+        const key = positionKey(raw.symbol, raw.venue, outcome);
+        const entryPrice = Number.isFinite(Number(raw.entryPrice)) ? Number(raw.entryPrice) : 0;
+        const currentPrice = Number.isFinite(Number(raw.currentPrice)) ? Number(raw.currentPrice) : entryPrice;
+        const direction: 'LONG' | 'SHORT' = raw.direction === 'SHORT' ? 'SHORT' : 'LONG';
+        const computedUnrealized = direction === 'LONG'
+          ? (currentPrice - entryPrice) * size
+          : (entryPrice - currentPrice) * size;
+        const leverage = Number(raw.leverage) > 0 ? Number(raw.leverage) : 1;
+        this.livePositions.set(key, {
+          id: typeof raw.id === 'string' ? raw.id : `POS_RESTORE_${key}`,
+          symbol: raw.symbol,
+          venue: raw.venue,
+          outcome,
+          direction,
+          size,
+          entryPrice,
+          currentPrice,
+          unrealizedPnl: Number.isFinite(Number(raw.unrealizedPnl)) ? Number(raw.unrealizedPnl) : computedUnrealized,
+          unrealizedPnlPct: entryPrice > 0 ? (computedUnrealized / (entryPrice * size)) * 100 : 0,
+          realizedPnl: Number.isFinite(Number(raw.realizedPnl)) ? Number(raw.realizedPnl) : 0,
+          notionalUsd: size * currentPrice,
+          marginUsd: Number.isFinite(Number(raw.marginUsd)) ? Number(raw.marginUsd) : (size * entryPrice) / leverage,
+          leverage,
+          stopLoss: raw.stopLoss,
+          takeProfit: raw.takeProfit,
+          strategyId: typeof raw.strategyId === 'string' ? raw.strategyId : 'restored',
+          openedAt: Number.isFinite(Number(raw.openedAt)) ? Number(raw.openedAt) : Date.now(),
+          updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now(),
+          accumulatedFundingUsd: Number.isFinite(Number(raw.accumulatedFundingUsd)) ? Number(raw.accumulatedFundingUsd) : 0,
+          peakPrice: Number.isFinite(Number(raw.peakPrice)) ? Number(raw.peakPrice) : currentPrice,
+          peakPnlPct: Number.isFinite(Number(raw.peakPnlPct)) ? Number(raw.peakPnlPct) : 0
+        });
+      }
+    }
+    this.recalculateMode('LIVE');
+    return { restoredPositions: this.livePositions.size, restoredCashUsd: this.liveState.cashUsd };
+  }
+
+  public setLivePosition(pos: IPosition): void {
+    this.livePositions.set(positionKey(pos.symbol, pos.venue, pos.outcome), pos);
+  }
+
+  public removeLivePosition(symbol: string, venue: VenueId, outcome?: PredictionOutcome): boolean {
+    return this.livePositions.delete(positionKey(symbol, venue, outcome));
+  }
+
+  public setLiveCashUsd(cashUsd: number): void {
+    if (Number.isFinite(cashUsd) && cashUsd >= 0) {
+      this.liveState.cashUsd = cashUsd;
+    }
+  }
+
+  public commitLiveReconciliation(): void {
+    this.recalculateMode('LIVE');
+    this.persistLiveState();
+  }
+
   public getPosition(symbol: string, outcome?: PredictionOutcome): IPosition | undefined {
     if (outcome) {
       return this.currentPositions.get(positionKey(symbol, 'polymarket', outcome)) ?? this.currentPositions.get(symbol);
@@ -164,19 +261,21 @@ export class PortfolioEngine {
     return [...this.fillsHistory];
   }
 
-  public onFill(fill: IFill, order: IOrder) {
+  public onFill(fill: IFill, order: IOrder, targetMode?: PortfolioTradingMode) {
     this.fillsHistory.unshift(fill);
     const isBuy = order.direction === 'BUY';
     const fillNotional = fill.price * fill.size;
 
-    const state = this.currentState;
-    const positions = this.currentPositions;
+    const mode = targetMode ?? this.tradingMode;
+    const state = mode === 'LIVE' ? this.liveState : this.paperState;
+    const positions = mode === 'LIVE' ? this.livePositions : this.paperPositions;
     const outcome: PredictionOutcome | undefined = fill.venue === 'polymarket'
       ? (order.outcome === 'NO' ? 'NO' : 'YES')
       : order.outcome;
     const posKey = positionKey(fill.symbol, fill.venue, outcome);
 
-    state.cashUsd -= fill.feeUsd;
+    // A buy spends cash for the filled cost; a sell returns the proceeds.
+    state.cashUsd += isBuy ? -(fillNotional + fill.feeUsd) : (fillNotional - fill.feeUsd);
     state.totalTrades += 1;
 
     let position = positions.get(posKey);
@@ -216,6 +315,7 @@ export class PortfolioEngine {
         position.entryPrice = (position.entryPrice * position.size + fill.price * fill.size) / totalSize;
         position.size = totalSize;
         position.notionalUsd = position.size * position.currentPrice;
+        position.marginUsd = (position.size * position.entryPrice) / (position.leverage || 1);
         position.peakPrice = Math.max(position.peakPrice ?? fill.price, fill.price);
       } else {
         // Reducing or closing position
@@ -225,7 +325,6 @@ export class PortfolioEngine {
 
         state.totalRealizedPnlUsd += closedPnl;
         state.todayPnlUsd += closedPnl;
-        state.cashUsd += closedPnl;
         position.realizedPnl += closedPnl;
         position.size -= closedSize;
 
@@ -233,12 +332,16 @@ export class PortfolioEngine {
           positions.delete(posKey);
         } else {
           position.notionalUsd = position.size * position.currentPrice;
+          position.marginUsd = (position.size * position.entryPrice) / (position.leverage || 1);
         }
       }
     }
 
-    this.recalculateState();
+    this.recalculateMode(mode);
+    if (mode === 'LIVE') this.persistLiveState();
   }
+
+  private lastLivePersistAt = 0;
 
   public updateMarketPrice(market: IMarketData) {
     const pos = this.currentPositions.get(positionKey(market.symbol, market.venue, market.contractOutcome));
@@ -263,6 +366,10 @@ export class PortfolioEngine {
     }
 
     this.recalculateState();
+    if (this.tradingMode === 'LIVE' && Date.now() - this.lastLivePersistAt > 5000) {
+      this.lastLivePersistAt = Date.now();
+      this.persistLiveState();
+    }
   }
 
   /**
@@ -329,6 +436,7 @@ export class PortfolioEngine {
     if (receiptList.length > 50) receiptList.pop();
 
     this.recalculateState();
+    if (mode === 'LIVE') this.persistLiveState();
     return receipt;
   }
 
@@ -458,6 +566,7 @@ export class PortfolioEngine {
     globalProfitSplitterEngine.executeWithdrawal('default_user', amountUsd);
 
     this.recalculateState();
+    if (this.tradingMode === 'LIVE') this.persistLiveState();
     return { success: true, receipt };
   }
 
@@ -479,13 +588,18 @@ export class PortfolioEngine {
   }
 
   public recalculateState() {
-    const state = this.currentState;
-    const positions = this.currentPositions;
-    const basis = this.currentInitialCapital;
+    this.recalculateMode(this.tradingMode);
+  }
+
+  private recalculateMode(mode: PortfolioTradingMode) {
+    const state = mode === 'LIVE' ? this.liveState : this.paperState;
+    const positions = mode === 'LIVE' ? this.livePositions : this.paperPositions;
+    const basis = mode === 'LIVE' ? this.liveInitialCapital : this.paperInitialCapital;
 
     let totalUnrealized = 0;
     let totalUsedMargin = 0;
     let totalNotional = 0;
+    let totalPositionValue = 0;
 
     const venueNotional: Record<string, number> = {};
     const stratNotional: Record<string, number> = {};
@@ -494,12 +608,14 @@ export class PortfolioEngine {
       totalUnrealized += pos.unrealizedPnl;
       totalUsedMargin += pos.marginUsd;
       totalNotional += pos.notionalUsd;
+      const positionValue = pos.size * pos.currentPrice;
+      totalPositionValue += pos.direction === 'LONG' ? positionValue : -positionValue;
 
       venueNotional[pos.venue] = (venueNotional[pos.venue] || 0) + pos.notionalUsd;
       stratNotional[pos.strategyId] = (stratNotional[pos.strategyId] || 0) + pos.notionalUsd;
     }
 
-    const equity = state.cashUsd + totalUnrealized;
+    const equity = state.cashUsd + totalPositionValue;
     state.equityUsd = equity;
     state.totalUnrealizedPnlUsd = totalUnrealized;
     state.usedMarginUsd = totalUsedMargin;
@@ -536,11 +652,14 @@ export class PortfolioEngine {
     const positions = this.currentPositions;
     const closedPositions = Array.from(positions.values());
     for (const pos of closedPositions) {
+      const closeValue = pos.size * pos.currentPrice;
+      state.cashUsd += pos.direction === 'LONG' ? closeValue : -closeValue;
       state.totalRealizedPnlUsd += pos.unrealizedPnl;
-      state.cashUsd += pos.unrealizedPnl;
+      state.todayPnlUsd += pos.unrealizedPnl;
     }
     positions.clear();
     this.recalculateState();
+    if (this.tradingMode === 'LIVE') this.persistLiveState();
     return closedPositions;
   }
 }

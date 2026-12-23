@@ -15,13 +15,16 @@ import { PortfolioEngine, globalPortfolio } from '../portfolio/portfolioEngine';
 import { ProfitSplitterEngine, globalProfitSplitterEngine } from '../core/profitSplitterEngine';
 import { globalSolanaSniper } from '../solana_sniper/solanaSniperEngine';
 import { NovigPredictionMarketEngine } from '../prediction/novigEngine';
-import { globalExecutionEngine } from '../execution/executionEngine';
+import { ExecutionEngine, globalExecutionEngine } from '../execution/executionEngine';
 import { globalOrchestrator } from '../core/orchestrator';
 import { globalVenueRegistry } from '../execution/adapters/venueRegistry';
 import { PolymarketClobAdapter } from '../execution/adapters/polymarketClobAdapter';
 import { KalshiAdapter } from '../execution/adapters/kalshiAdapter';
 import { SolanaAdapter } from '../execution/adapters/solanaAdapter';
 import { checkLiveOrderSafety } from '../execution/liveOrderSafety';
+import { checkApiRequestAuth } from '../auth/apiAuth';
+import { reconcileLivePortfolioWithVenues } from '../portfolio/liveReconciliation';
+import { OrderReconciliationWorker } from '../execution/orderReconciliationWorker';
 import type { IVenueAdapter, IVenueExecutionResult, IVenueOrderParams } from '../execution/adapters/types';
 import { getPolymarketToken, registerPolymarketTokens } from '../data/polymarketTokenMap';
 import { LiveVenueFeedManager, globalLiveVenueFeed } from '../data/liveVenueFeed';
@@ -1159,7 +1162,7 @@ export class ComprehensiveTestSuite {
       });
 
       // Activate kill switch
-      globalOrchestrator.setKillSwitch(true);
+      await globalOrchestrator.setKillSwitch(true);
       const statusAfterKill = globalOrchestrator.getStatus();
 
       // Attempt order while kill switch is active -> MUST be blocked
@@ -1178,7 +1181,7 @@ export class ComprehensiveTestSuite {
                               blockedRes.message.includes('QUADRUPLE_SAFETY_GATE_2_REJECTED');
 
       // Clear kill switch to restore test environment
-      globalOrchestrator.setKillSwitch(false);
+      await globalOrchestrator.setKillSwitch(false);
 
       results.push({
         category: 'Failure: Safety & Emergency Systems',
@@ -1410,7 +1413,7 @@ export class ComprehensiveTestSuite {
       const fillRecorded = globalExecutionEngine.getFills().some(f => f.symbol === symbol && f.size === 2.5 && f.price === 0.4);
       const partialOk = res.success === true && res.message.includes('partially filled') &&
         order?.status === 'PARTIALLY_FILLED' && order?.filledSize === 2.5 && order?.notionalUsd === 4 &&
-        position?.size === 2.5 && fillRecorded && Math.abs(globalPortfolio.getLiveState().cashUsd - (cashBefore - 0.01)) < 1e-6;
+        position?.size === 2.5 && fillRecorded && Math.abs(globalPortfolio.getLiveState().cashUsd - (cashBefore - (2.5 * 0.4 + 0.01))) < 1e-6;
 
       if (originalAdapter) globalVenueRegistry.register(originalAdapter);
       globalOrchestrator.setMode('PAPER');
@@ -1424,7 +1427,7 @@ export class ComprehensiveTestSuite {
         passed: partialOk,
         durationMs: Number((performance.now() - start).toFixed(2)),
         message: partialOk
-          ? 'Partial fill verified: a 2.5/10 fill records order PARTIALLY_FILLED, books position size 2.5, records one fill, and charges only the reported fee.'
+          ? 'Partial fill verified: a 2.5/10 fill records order PARTIALLY_FILLED, books position size 2.5, records one fill, and subtracts only the filled cost plus the reported fee from cash.'
           : `Partial fill handling failed (order=${order?.status}, filled=${order?.filledSize}, position=${position?.size}, fill=${fillRecorded}).`
       });
     }
@@ -1869,11 +1872,12 @@ export class ComprehensiveTestSuite {
       const passed = harvestCalled && observed.yes === 0.7 && observed.no === 0.3 &&
         Math.abs((observed.yesPnl ?? 0) - 20) < 1e-6 && Math.abs((observed.noPnl ?? 0) + 20) < 1e-6;
 
-      // Remove test positions and feed entries so later tests start clean.
-      const livePositions = (globalPortfolio as any).livePositions as Map<string, any> | undefined;
-      if (livePositions) {
-        livePositions.delete(`${symbol}:YES`);
-        livePositions.delete(`${symbol}:NO`);
+      // Close test positions at entry price so cash returns, then remove feed entries.
+      for (const outcome of ['YES', 'NO'] as const) {
+        globalPortfolio.onFill(
+          { id: `ORCH_MARK_CLEAN_${outcome}`, orderId: baseOrder.id, symbol, venue: 'polymarket', price: 0.5, size: 100, feeUsd: 0, liquidity: 'TAKER', timestamp: Date.now() },
+          { ...baseOrder, direction: 'SELL', outcome, price: 0.5, size: 100, notionalUsd: 50 }
+        );
       }
       const liveMarkets = (globalLiveVenueFeed as any).liveMarkets as Map<string, any> | undefined;
       if (liveMarkets) {
@@ -1894,6 +1898,891 @@ export class ComprehensiveTestSuite {
         message: passed
           ? 'Orchestrator LIVE mode verified: with stubbed live YES (0.70) and NO (0.30) quotes, both positions mark to +20 and -20 P&L before the harvest check runs.'
           : `Orchestrator live mark test failed (harvestCalled=${harvestCalled}, yesAtHarvest=${observed.yes}, noAtHarvest=${observed.no}, yesPnl=${observed.yesPnl}, noPnl=${observed.noPnl}).`
+      });
+    }
+
+    // UNIT TEST 35: Live Kill Switch Cancels Venue Orders and Sells Live Positions
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const prevState = (globalOrchestrator as any).state;
+      const originalPoly = globalVenueRegistry.getAdapter('polymarket');
+      const originalKalshi = globalVenueRegistry.getAdapter('kalshi');
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_KILL_LIVE', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const stamp = Date.now();
+      const yesSym = `POLY:KILL_LIVE_YES_${stamp}`;
+      const noSym = `POLY:KILL_LIVE_NO_${stamp}`;
+      const restSym = `POLY:KILL_REST_${stamp}`;
+      const kalshiSym = `KALSHI:KILL_LIVE_${stamp}`;
+
+      const submitted: IVenueOrderParams[] = [];
+      const canceled: { venueOrderId: string; symbol: string }[] = [];
+      let polySeq = 0;
+      const fakePoly: IVenueAdapter = {
+        venue: 'polymarket',
+        getName: () => 'Fake Polymarket',
+        getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async (order) => {
+          submitted.push(order);
+          const id = `fake-poly-${++polySeq}`;
+          if (order.symbol === restSym) {
+            return { success: true, venueOrderId: id, status: 'SUBMITTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'resting', latencyMs: 1 };
+          }
+          return { success: true, venueOrderId: id, status: 'FILLED', filledSize: order.size, avgFillPrice: order.price!, feeUsd: 0, message: 'filled', latencyMs: 1 };
+        },
+        cancelOrder: async (venueOrderId, symbol) => {
+          canceled.push({ venueOrderId, symbol });
+          return { success: true, message: 'canceled at fake venue' };
+        },
+        getOrderStatus: async () => null,
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+
+      let kalshiSeq = 0;
+      const fakeKalshi: IVenueAdapter = {
+        venue: 'kalshi',
+        getName: () => 'Fake Kalshi',
+        getCredentialsStatus: () => ({ venue: 'kalshi', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async (order) => {
+          submitted.push(order);
+          if (order.reduceOnly) {
+            return { success: false, venueOrderId: `fake-kalshi-close-${++kalshiSeq}`, status: 'REJECTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'fake close rejected', latencyMs: 1 };
+          }
+          return { success: true, venueOrderId: `fake-kalshi-${++kalshiSeq}`, status: 'FILLED', filledSize: order.size, avgFillPrice: order.price!, feeUsd: 0, message: 'filled', latencyMs: 1 };
+        },
+        cancelOrder: async () => ({ success: true, message: 'ok' }),
+        getOrderStatus: async () => null,
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+      globalVenueRegistry.register(fakePoly);
+      globalVenueRegistry.register(fakeKalshi);
+
+      const liveMarkets = (globalLiveVenueFeed as any).liveMarkets as Map<string, any>;
+      const quoteTime = Date.now();
+      const makeQuote = (symbol: string, outcome: 'YES' | 'NO', bid: number) => ({
+        id: `${symbol}-${outcome}`, symbol, venue: 'polymarket', assetType: 'prediction',
+        baseAsset: outcome, quoteAsset: 'USDC', bid, ask: Number((bid + 0.02).toFixed(2)),
+        lastPrice: Number((bid + 0.01).toFixed(2)), midPrice: Number((bid + 0.01).toFixed(2)),
+        volume24h: 1000, spreadBps: 20, depthLiquidityUsd: 5000, timestamp: quoteTime, contractOutcome: outcome
+      });
+      liveMarkets.set(`${yesSym}:YES`, makeQuote(yesSym, 'YES', 0.42));
+      liveMarkets.set(`${noSym}:NO`, makeQuote(noSym, 'NO', 0.57));
+
+      let passed = false;
+      let detail = '';
+      try {
+        const openLive = (symbol: string, venue: 'polymarket' | 'kalshi', outcome?: 'YES' | 'NO') =>
+          globalExecutionEngine.submitOrder({
+            symbol, venue, direction: 'BUY', orderType: 'LIMIT', outcome,
+            size: 10, price: 0.5, clientOrderId: `kill-open-${Math.random()}`
+          });
+        const openedYes = await openLive(yesSym, 'polymarket', 'YES');
+        const openedNo = await openLive(noSym, 'polymarket', 'NO');
+        const openedKalshi = await openLive(kalshiSym, 'kalshi');
+        const resting = await globalExecutionEngine.submitOrder({
+          symbol: restSym, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT',
+          size: 1, price: 0.4, clientOrderId: `kill-rest-${stamp}`
+        });
+        const restOrderBefore = globalExecutionEngine.getOrders().filter(o => o.symbol === restSym).slice(-1)[0];
+
+        await globalOrchestrator.setKillSwitch(true);
+
+        const safetyDuringKill = checkLiveOrderSafety({
+          symbol: yesSym, venue: 'polymarket', direction: 'SELL', orderType: 'MARKET', outcome: 'YES',
+          size: 10, price: 0.42, clientOrderId: 'kill-safety', maxSlippageBps: 50, reduceOnly: true
+        });
+        const safetyBlockedNormal = checkLiveOrderSafety({
+          symbol: yesSym, venue: 'polymarket', direction: 'BUY', orderType: 'MARKET', outcome: 'YES',
+          size: 10, price: 0.42, clientOrderId: 'kill-safety-buy', maxSlippageBps: 50
+        });
+
+        const closes = submitted.filter(o => o.reduceOnly);
+        const yesClose = closes.find(o => o.symbol === yesSym && o.outcome === 'YES');
+        const noClose = closes.find(o => o.symbol === noSym && o.outcome === 'NO');
+        const kalshiClose = closes.find(o => o.symbol === kalshiSym);
+        const remaining = globalPortfolio.getLivePositions().map(p => `${p.symbol}:${p.outcome ?? ''}`);
+        const restOrderAfter = globalExecutionEngine.getOrders().filter(o => o.symbol === restSym).slice(-1)[0];
+        const logs = globalOrchestrator.getLogs().map(l => l.message);
+
+        const cancelOk = Boolean(restOrderBefore?.venueOrderId) &&
+          canceled.some(c => c.venueOrderId === restOrderBefore?.venueOrderId && c.symbol === restSym) &&
+          restOrderAfter?.status === 'CANCELED';
+        const yesOk = openedYes.success && yesClose?.direction === 'SELL' && yesClose?.outcome === 'YES' &&
+          yesClose?.size === 10 && yesClose?.price === 0.42 && yesClose?.orderType === 'MARKET' &&
+          !remaining.includes(`${yesSym}:YES`);
+        const noOk = openedNo.success && noClose?.direction === 'SELL' && noClose?.outcome === 'NO' &&
+          noClose?.size === 10 && noClose?.price === 0.57 && noClose?.orderType === 'MARKET' &&
+          !remaining.includes(`${noSym}:NO`);
+        const kalshiKept = openedKalshi.success && Boolean(kalshiClose) &&
+          remaining.includes(`${kalshiSym}:`) &&
+          logs.some(m => m.includes('EMERGENCY_CLOSE_FAILED') && m.includes(kalshiSym));
+        const safetyOk = safetyDuringKill.allowed === true && safetyBlockedNormal.allowed === false;
+        const closeOrdersRecorded = globalExecutionEngine.getOrders().some(o =>
+          o.symbol === yesSym && o.strategyId === 'emergency_kill_switch' && o.status === 'FILLED' &&
+          o.reduceOnly === true && Boolean(o.venueOrderId));
+
+        passed = cancelOk && yesOk && noOk && kalshiKept && safetyOk && closeOrdersRecorded;
+        detail = `cancel=${cancelOk}, yes=${yesOk}, no=${noOk}, kalshiKept=${kalshiKept}, safety=${safetyOk}, recorded=${closeOrdersRecorded}, opens=${openedYes.success}/${openedNo.success}/${openedKalshi.success}/${resting.success}, messages=${openedYes.message} | ${openedNo.message} | ${openedKalshi.message} | ${resting.message}`;
+      } finally {
+        await globalOrchestrator.setKillSwitch(false);
+        if (originalPoly) globalVenueRegistry.register(originalPoly);
+        if (originalKalshi) globalVenueRegistry.register(originalKalshi);
+        const livePosMap = (globalPortfolio as any).livePositions as Map<string, any>;
+        for (const key of [`${yesSym}:YES`, `${yesSym}:NO`, `${noSym}:YES`, `${noSym}:NO`, kalshiSym]) {
+          livePosMap.delete(key);
+        }
+        liveMarkets.delete(`${yesSym}:YES`);
+        liveMarkets.delete(`${noSym}:NO`);
+        globalOrchestrator.setMode('PAPER');
+        globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+        (globalOrchestrator as any).state = prevState;
+        if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+        else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+      }
+
+      results.push({
+        category: 'Failure: Safety & Emergency Systems',
+        name: 'Live Kill Switch Cancels Venue Orders and Sells Live Positions',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Live kill switch verified: working orders are canceled at the venue, live YES and NO positions close with reduce-only SELL orders at the live bid, and a failed close stays open and is logged.'
+          : `Live kill switch test failed (${detail}).`
+      });
+    }
+
+    // UNIT TEST 36: Fill Cash Accounting, Equity, Margin, and Zero-Balance Guard
+    {
+      const start = performance.now();
+      const portfolio = new PortfolioEngine(10000);
+      const symbol = 'POLY:CASH_ACCOUNTING_TEST';
+      const makeOrder = (direction: 'BUY' | 'SELL', price: number, size: number, feeUsd: number) => ({
+        id: `CASH_ORDER_${direction}_${price}_${size}`, clientOrderId: `cash-${direction}-${price}-${size}`, symbol,
+        venue: 'polymarket' as const, direction, orderType: 'MARKET' as const, outcome: 'YES' as const,
+        price, size, notionalUsd: price * size, filledSize: size, avgFillPrice: price, status: 'FILLED' as const,
+        algorithm: 'DIRECT' as const, reduceOnly: false, postOnly: false, maxSlippageBps: 30,
+        timestamp: Date.now(), updatedAt: Date.now(), strategyId: 'test', feesPaidUsd: feeUsd,
+        slippageIncurredBps: 0, simulatedLatencyMs: 0
+      });
+      const makeFill = (direction: 'BUY' | 'SELL', price: number, size: number, feeUsd: number): IFill => ({
+        id: `CASH_FILL_${direction}_${price}_${size}`, orderId: `CASH_ORDER_${direction}_${price}_${size}`, symbol,
+        venue: 'polymarket', price, size, feeUsd, liquidity: 'TAKER', timestamp: Date.now()
+      });
+      const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+
+      // Buy 100 @ $0.50 with $1 fee.
+      portfolio.onFill(makeFill('BUY', 0.5, 100, 1), makeOrder('BUY', 0.5, 100, 1));
+      let state = portfolio.getState();
+      let pos = portfolio.getPosition(symbol, 'YES');
+      const buyOk = near(state.cashUsd, 9949) && near(state.equityUsd, 9999) &&
+        near(state.usedMarginUsd, 50) && near(state.availableMarginUsd, 9949) &&
+        pos?.size === 100 && near(pos.entryPrice, 0.5);
+
+      // Mark to $0.70: equity grows by $20 unrealized.
+      portfolio.updateMarketPrice({
+        id: symbol, symbol, venue: 'polymarket', assetType: 'prediction', baseAsset: 'YES', quoteAsset: 'USDC',
+        bid: 0.69, ask: 0.71, lastPrice: 0.7, midPrice: 0.7, volume24h: 1000, spreadBps: 20,
+        depthLiquidityUsd: 5000, timestamp: Date.now(), contractOutcome: 'YES'
+      });
+      state = portfolio.getState();
+      pos = portfolio.getPosition(symbol, 'YES');
+      const markOk = near(state.cashUsd, 9949) && near(state.equityUsd, 10019) &&
+        near(state.totalUnrealizedPnlUsd, 20) && near(state.availableMarginUsd, 9969) &&
+        near(pos?.unrealizedPnl ?? 0, 20);
+
+      // Sell 40 @ $0.70 with $0.40 fee: cash returns $27.60 net, margin drops to $30.
+      portfolio.onFill(makeFill('SELL', 0.7, 40, 0.4), makeOrder('SELL', 0.7, 40, 0.4));
+      state = portfolio.getState();
+      pos = portfolio.getPosition(symbol, 'YES');
+      const partialSellOk = near(state.cashUsd, 9976.6) && near(state.equityUsd, 10018.6) &&
+        near(state.usedMarginUsd, 30) && near(state.availableMarginUsd, 9988.6) &&
+        near(pos?.size ?? 0, 60) && near(pos?.realizedPnl ?? 0, 8);
+
+      // Sell remaining 60 @ $0.80 with $0.48 fee: position closes, all cash returns.
+      portfolio.onFill(makeFill('SELL', 0.8, 60, 0.48), makeOrder('SELL', 0.8, 60, 0.48));
+      state = portfolio.getState();
+      const closedPos = portfolio.getPosition(symbol, 'YES');
+      const closeOk = closedPos === undefined && near(state.cashUsd, 10024.12) &&
+        near(state.equityUsd, 10024.12) && near(state.usedMarginUsd, 0) &&
+        near(state.availableMarginUsd, 10024.12) && near(state.totalRealizedPnlUsd, 26);
+
+      // Spend all cash in a small account: the zero-balance guard condition must engage, then clear after a deposit.
+      const drained = new PortfolioEngine(100);
+      drained.onFill(
+        { id: 'CASH_FILL_DRAIN', orderId: 'CASH_ORDER_DRAIN', symbol, venue: 'polymarket', price: 0.5, size: 200, feeUsd: 0, liquidity: 'TAKER', timestamp: Date.now() },
+        makeOrder('BUY', 0.5, 200, 0)
+      );
+      const drainedState = drained.getState();
+      const guardBlocked = drainedState.cashUsd <= 0 && drainedState.availableMarginUsd <= 0 && near(drainedState.equityUsd, 100);
+      drained.depositCash(50, 'USDC', '0xTEST_FILL_GUARD', 'test', 'test_user', 'PAPER');
+      const afterDeposit = drained.getState();
+      const guardCleared = afterDeposit.cashUsd > 0 && afterDeposit.availableMarginUsd > 0 && near(afterDeposit.cashUsd, 50) && near(afterDeposit.availableMarginUsd, 50);
+
+      const passed = buyOk && markOk && partialSellOk && closeOk && guardBlocked && guardCleared;
+      results.push({
+        category: 'Unit: Portfolio Accounting',
+        name: 'Fill Cash Accounting Keeps Equity, Margin, and Zero-Balance Guard Correct',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Fill cash accounting verified: a buy subtracts cost plus fee, a sell returns net proceeds, equity equals cash plus position value, margin shrinks as size closes, and the zero-balance guard blocks when cash is spent and clears after a deposit.'
+          : `Cash accounting test failed (buy=${buyOk}, mark=${markOk}, partialSell=${partialSellOk}, close=${closeOk}, guardBlocked=${guardBlocked}, guardCleared=${guardCleared}).`
+      });
+    }
+
+    // UNIT TEST 37: Server-Side API Token Gate for Sensitive POST Endpoints
+    {
+      const start = performance.now();
+      const prevToken = process.env.API_AUTH_TOKEN;
+
+      delete process.env.API_AUTH_TOKEN;
+      const unconfigured = checkApiRequestAuth({ headers: {} });
+      const unconfiguredOk = unconfigured.allowed === false && unconfigured.status === 503 && unconfigured.code === 'API_AUTH_NOT_CONFIGURED';
+
+      process.env.API_AUTH_TOKEN = 'server-secret-token';
+      const missing = checkApiRequestAuth({ headers: {} });
+      const wrongKey = checkApiRequestAuth({ headers: { 'x-api-key': 'wrong-token' } });
+      const wrongScheme = checkApiRequestAuth({ headers: { authorization: 'Basic server-secret-token' } });
+      const rejectedOk = missing.allowed === false && missing.status === 401 && missing.code === 'API_AUTH_REQUIRED' &&
+        wrongKey.allowed === false && wrongKey.status === 401 && wrongScheme.allowed === false && wrongScheme.status === 401;
+
+      const bearer = checkApiRequestAuth({ headers: { authorization: 'Bearer server-secret-token' } });
+      const bearerLower = checkApiRequestAuth({ headers: { authorization: 'bearer server-secret-token' } });
+      const apiKey = checkApiRequestAuth({ headers: { 'x-api-key': 'server-secret-token' } });
+      const acceptedOk = bearer.allowed === true && bearerLower.allowed === true && apiKey.allowed === true;
+
+      if (prevToken === undefined) delete process.env.API_AUTH_TOKEN;
+      else process.env.API_AUTH_TOKEN = prevToken;
+
+      const passed = unconfiguredOk && rejectedOk && acceptedOk;
+      results.push({
+        category: 'Unit: API Security',
+        name: 'Sensitive POST Endpoints Require Server API Token',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'API token gate verified: missing server token config locks the endpoint with 503, missing or wrong tokens get 401, and valid Bearer or X-API-Key tokens pass.'
+          : `API token gate test failed (unconfigured=${unconfiguredOk}, rejected=${rejectedOk}, accepted=${acceptedOk}).`
+      });
+    }
+
+    // UNIT TEST 38: Durable Live Portfolio Snapshot and Startup Venue Reconciliation
+    {
+      const start = performance.now();
+      const prevLedgerSnapshot = globalDbPool.getLivePortfolio();
+      const prevLiveSnapshot = globalPortfolio.getLiveSnapshot();
+      const prevTradingMode = globalPortfolio.getTradingMode();
+      const originalPoly = globalVenueRegistry.getAdapter('polymarket');
+
+      let persistOk = false;
+      let restoreOk = false;
+      let reconOk = false;
+      let detail = '';
+      try {
+        // 1. A live fill saves positions, cash, and P&L to the durable ledger.
+        const source = new PortfolioEngine(0);
+        source.depositCash(1000, 'USDC', '0xTEST_FILL_SNAPSHOT', 'test', 'test_user', 'LIVE');
+        const buyOrder = {
+          id: 'SNAP_BUY_ORDER', clientOrderId: 'snap-buy', symbol: 'POLY:SNAP_TEST', venue: 'polymarket' as const,
+          direction: 'BUY' as const, orderType: 'MARKET' as const, outcome: 'YES' as const, price: 0.5, size: 100,
+          notionalUsd: 50, filledSize: 100, avgFillPrice: 0.5, status: 'FILLED' as const, algorithm: 'DIRECT' as const,
+          reduceOnly: false, postOnly: false, maxSlippageBps: 30, timestamp: Date.now(), updatedAt: Date.now(),
+          strategyId: 'test', feesPaidUsd: 1, slippageIncurredBps: 0, simulatedLatencyMs: 0
+        };
+        source.onFill(
+          { id: 'SNAP_BUY_FILL', orderId: buyOrder.id, symbol: buyOrder.symbol, venue: 'polymarket', price: 0.5, size: 100, feeUsd: 1, liquidity: 'TAKER', timestamp: Date.now() },
+          buyOrder,
+          'LIVE'
+        );
+        const stored = globalDbPool.getLivePortfolio();
+        persistOk = Boolean(stored) && stored!.positions.length === 1 && stored!.positions[0].symbol === 'POLY:SNAP_TEST' &&
+          stored!.positions[0].outcome === 'YES' && Math.abs(stored!.state.cashUsd - 949) < 1e-6 &&
+          Math.abs(stored!.state.totalRealizedPnlUsd) < 1e-6;
+
+        // 2. A fresh portfolio restores cash, positions, and P&L from durable storage.
+        const restored = new PortfolioEngine(0);
+        const restoreResult = restored.restoreLiveSnapshot(stored);
+        restored.setTradingMode('LIVE');
+        const restoredState = restored.getState();
+        const restoredPos = restored.getPosition('POLY:SNAP_TEST', 'YES');
+        restoreOk = Boolean(restoreResult) && restoreResult!.restoredPositions === 1 &&
+          Math.abs(restoreResult!.restoredCashUsd - 949) < 1e-6 &&
+          restoredPos?.size === 100 && restoredPos?.entryPrice === 0.5 && restoredPos?.outcome === 'YES' &&
+          Math.abs(restoredState.cashUsd - 949) < 1e-6 && Math.abs(restoredState.equityUsd - 999) < 1e-6;
+
+        // 3. Startup reconciliation: venue snapshot updates size/prices, adds new, removes closed, updates cash.
+        const makeLivePos = (over: any) => ({
+          id: 'RECON_ID', symbol: 'POLY:RECON_KEEP', venue: 'polymarket' as const, outcome: 'YES' as const,
+          direction: 'LONG' as const, size: 100, entryPrice: 0.5, currentPrice: 0.5, unrealizedPnl: 0,
+          unrealizedPnlPct: 0, realizedPnl: 5, notionalUsd: 50, marginUsd: 50, leverage: 1,
+          strategyId: 'test', openedAt: Date.now(), updatedAt: Date.now(), accumulatedFundingUsd: 0,
+          peakPrice: 0.5, peakPnlPct: 0, ...over
+        });
+        globalPortfolio.restoreLiveSnapshot({
+          initialCapital: 1000,
+          state: { cashUsd: 900, totalRealizedPnlUsd: 5, todayPnlUsd: 5 },
+          positions: [
+            makeLivePos({ id: 'RECON_KEEP', symbol: 'POLY:RECON_KEEP' }),
+            makeLivePos({ id: 'RECON_GONE', symbol: 'POLY:RECON_GONE', size: 50, entryPrice: 0.4, currentPrice: 0.4, marginUsd: 20, notionalUsd: 20 })
+          ]
+        });
+        const fakeAdapter: IVenueAdapter = {
+          venue: 'polymarket',
+          getName: () => 'Fake Reconcile Venue',
+          getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+          submitOrder: async () => ({ success: false, status: 'REJECTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'not used', latencyMs: 1 }),
+          cancelOrder: async () => ({ success: true, message: 'ok' }),
+          getOrderStatus: async () => null,
+          ping: async () => ({ alive: true, latencyMs: 1 }),
+          getReconciliationSnapshot: async () => ({
+            cashUsd: 875.5,
+            positions: [
+              { symbol: 'POLY:RECON_KEEP', outcome: 'YES' as const, size: 150, entryPrice: 0.5, currentPrice: 0.6, direction: 'LONG' as const },
+              { symbol: 'POLY:RECON_NEW', outcome: 'NO' as const, size: 20, entryPrice: 0.3, currentPrice: 0.35, direction: 'LONG' as const }
+            ]
+          })
+        };
+        globalVenueRegistry.register(fakeAdapter);
+        const report = await reconcileLivePortfolioWithVenues();
+        const liveState = globalPortfolio.getLiveState();
+        const kept = globalPortfolio.getLivePositions().find(p => p.symbol === 'POLY:RECON_KEEP');
+        const addedPos = globalPortfolio.getLivePositions().find(p => p.symbol === 'POLY:RECON_NEW');
+        const gone = globalPortfolio.getLivePositions().find(p => p.symbol === 'POLY:RECON_GONE');
+        const savedAfterRecon = globalDbPool.getLivePortfolio();
+        reconOk = report.venuesChecked.includes('polymarket') &&
+          report.added.includes('POLY:RECON_NEW:NO') &&
+          report.removed.includes('POLY:RECON_GONE:YES') &&
+          report.resized.some(r => r.startsWith('POLY:RECON_KEEP:YES:')) &&
+          report.cashUpdated === true && Math.abs((report.cashUsd ?? 0) - 875.5) < 1e-6 &&
+          kept?.size === 150 && kept?.currentPrice === 0.6 && Math.abs((kept?.unrealizedPnl ?? 0) - 15) < 1e-6 &&
+          addedPos?.outcome === 'NO' && addedPos?.size === 20 && Math.abs((addedPos?.unrealizedPnl ?? 0) - 1) < 1e-6 &&
+          gone === undefined && Math.abs(liveState.cashUsd - 875.5) < 1e-6 &&
+          Math.abs(liveState.totalRealizedPnlUsd - 5) < 1e-6 &&
+          Boolean(savedAfterRecon) && savedAfterRecon!.positions.length === 2 &&
+          Math.abs(savedAfterRecon!.state.cashUsd - 875.5) < 1e-6;
+        detail = `persist=${persistOk}, restore=${restoreOk}, recon=${reconOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        if (originalPoly) globalVenueRegistry.register(originalPoly);
+        globalPortfolio.restoreLiveSnapshot(prevLiveSnapshot);
+        globalPortfolio.setTradingMode(prevTradingMode);
+        await globalDbPool.recordLivePortfolio(prevLedgerSnapshot);
+      }
+
+      const passed = persistOk && restoreOk && reconOk;
+      results.push({
+        category: 'Unit: Live Portfolio Persistence',
+        name: 'Live Positions, Cash, and P&L Survive Restart and Reconcile With Venues',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Live portfolio persistence verified: a live fill saves positions, cash, and P&L to the durable ledger; a fresh portfolio restores them; and startup reconciliation resizes, adds, and removes positions and updates cash from the venue snapshot.'
+          : `Live portfolio persistence test failed (${detail}).`
+      });
+    }
+
+    // UNIT TEST 39: Pending and Unconfirmed Order Reconciliation Worker
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const originalAdapter = globalVenueRegistry.getAdapter('polymarket');
+      const prevLiveSnapshot = globalPortfolio.getLiveSnapshot();
+      const prevLedgerSnapshot = globalDbPool.getLivePortfolio();
+      const prevTradingMode = globalPortfolio.getTradingMode();
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_RECON_WORKER', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const stamp = Date.now();
+      const fillSym = `POLY:WORKER_FILL_${stamp}`;
+      const cancelSym = `POLY:WORKER_CANCEL_${stamp}`;
+      const nullSym = `POLY:WORKER_NULL_${stamp}`;
+      const noIdSym = `POLY:WORKER_NOID_${stamp}`;
+      const workingSym = `POLY:WORKER_WORKING_${stamp}`;
+
+      const statusByVenueId = new Map<string, IVenueExecutionResult | null>();
+      const submitResponses = new Map<string, IVenueExecutionResult>();
+      const unknown = (venueOrderId?: string): IVenueExecutionResult => ({
+        success: false, status: 'SUBMITTED', venueOrderId, filledSize: 0, avgFillPrice: 0, feeUsd: 0,
+        message: 'timeout; state unknown', latencyMs: 1
+      });
+      submitResponses.set(fillSym, unknown(`worker-fill-${stamp}`));
+      submitResponses.set(cancelSym, unknown(`worker-cancel-${stamp}`));
+      submitResponses.set(nullSym, unknown(`worker-null-${stamp}`));
+      submitResponses.set(noIdSym, unknown());
+      submitResponses.set(workingSym, unknown(`worker-working-${stamp}`));
+      statusByVenueId.set(`worker-fill-${stamp}`, { success: true, venueOrderId: `worker-fill-${stamp}`, status: 'FILLED', filledSize: 10, avgFillPrice: 0.5, feeUsd: 0, message: 'filled', latencyMs: 1 });
+      statusByVenueId.set(`worker-cancel-${stamp}`, { success: true, venueOrderId: `worker-cancel-${stamp}`, status: 'CANCELLED', filledSize: 4, avgFillPrice: 0.5, feeUsd: 0, message: 'canceled after partial fill', latencyMs: 1 });
+      statusByVenueId.set(`worker-null-${stamp}`, null);
+      statusByVenueId.set(`worker-working-${stamp}`, { success: true, venueOrderId: `worker-working-${stamp}`, status: 'SUBMITTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'working', latencyMs: 1 });
+
+      const fakeAdapter: IVenueAdapter = {
+        venue: 'polymarket',
+        getName: () => 'Fake Worker Venue',
+        getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async (order) => submitResponses.get(order.symbol) || {
+          success: false, status: 'REJECTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'unexpected submit', latencyMs: 1
+        },
+        cancelOrder: async () => ({ success: true, message: 'ok' }),
+        getOrderStatus: async (venueOrderId) => statusByVenueId.has(venueOrderId) ? statusByVenueId.get(venueOrderId)! : null,
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+      globalVenueRegistry.register(fakeAdapter);
+
+      const worker = new OrderReconciliationWorker(3);
+      let passed = false;
+      let detail = '';
+      try {
+        const cashBefore = globalPortfolio.getLiveState().cashUsd;
+        const submitPending = (symbol: string) => globalExecutionEngine.submitOrder({
+          symbol, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', outcome: 'YES',
+          size: 10, price: 0.5, clientOrderId: `worker-${symbol}-${Math.random()}`
+        });
+        const submitResults = [
+          await submitPending(fillSym),
+          await submitPending(cancelSym),
+          await submitPending(nullSym),
+          await submitPending(noIdSym),
+          await submitPending(workingSym)
+        ];
+        const orderFor = (symbol: string) => globalExecutionEngine.getOrders().filter(o => o.symbol === symbol).slice(-1)[0];
+        const pendingBefore = submitResults.every(r => r.success === false && r.message.includes('EXCHANGE_UNCONFIRMED')) &&
+          [fillSym, cancelSym, nullSym, noIdSym, workingSym].every(s => {
+            const o = orderFor(s);
+            return o?.status === 'PENDING' && o?.unconfirmed === true;
+          }) && orderFor(fillSym)?.venueOrderId === `worker-fill-${stamp}` && !orderFor(noIdSym)?.venueOrderId;
+
+        const tick1 = await worker.tick();
+        await worker.tick();
+        const tick3 = await worker.tick();
+
+        const fillOrder = orderFor(fillSym);
+        const cancelOrder = orderFor(cancelSym);
+        const nullOrder = orderFor(nullSym);
+        const noIdOrder = orderFor(noIdSym);
+        const workingOrder = orderFor(workingSym);
+        const fillPos = globalPortfolio.getPosition(fillSym, 'YES');
+        const cancelPos = globalPortfolio.getPosition(cancelSym, 'YES');
+        const workingPos = globalPortfolio.getPosition(workingSym, 'YES');
+        const fillRecorded = globalExecutionEngine.getFills().some(f => f.symbol === fillSym && f.size === 10 && f.price === 0.5);
+        const reconcilerFillRecorded = globalExecutionEngine.getFills().some(f => f.symbol === cancelSym && f.size === 4 && f.price === 0.5);
+
+        const fillOk = fillOrder?.status === 'FILLED' && fillOrder?.filledSize === 10 && fillOrder?.unconfirmed === false &&
+          fillOrder?.requiresManualReview === false && fillPos?.size === 10 && fillPos?.outcome === 'YES' && fillRecorded;
+        const cancelOk = cancelOrder?.status === 'CANCELED' && cancelOrder?.filledSize === 4 && cancelOrder?.unconfirmed === false &&
+          cancelOrder?.requiresManualReview === false && cancelPos?.size === 4 && reconcilerFillRecorded;
+        const nullOk = nullOrder?.status === 'PENDING' && nullOrder?.requiresManualReview === true &&
+          nullOrder?.reconciliationAttempts === 3 && (nullOrder?.reconciliationNote || '').includes('[MANUAL_REVIEW]') &&
+          (nullOrder?.reconciliationNote || '').includes('Auto-check stopped after 3 attempts');
+        const noIdOk = noIdOrder?.status === 'PENDING' && noIdOrder?.requiresManualReview === true &&
+          (noIdOrder?.reconciliationNote || '').includes('No venue order ID');
+        const workingOk = workingOrder?.status === 'SUBMITTED' && workingOrder?.unconfirmed === false &&
+          workingOrder?.requiresManualReview === false && workingPos === undefined;
+        const cashOk = Math.abs(globalPortfolio.getLiveState().cashUsd - (cashBefore - 7)) < 1e-6;
+        const tickOk = tick1.checked >= 5 && tick1.filled >= 1 && tick1.flagged >= 1 && tick3.flagged >= 1;
+
+        passed = pendingBefore && fillOk && cancelOk && nullOk && noIdOk && workingOk && cashOk && tickOk;
+        detail = `pending=${pendingBefore}, fill=${fillOk}, cancel=${cancelOk}, null=${nullOk}, noId=${noIdOk}, working=${workingOk}, cash=${cashOk}, ticks=${tickOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        worker.stop();
+        if (originalAdapter) globalVenueRegistry.register(originalAdapter);
+        globalPortfolio.restoreLiveSnapshot(prevLiveSnapshot);
+        globalPortfolio.setTradingMode(prevTradingMode);
+        await globalDbPool.recordLivePortfolio(prevLedgerSnapshot);
+        globalOrchestrator.setMode('PAPER');
+        globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+        if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+        else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+      }
+
+      results.push({
+        category: 'Unit: Order Reconciliation',
+        name: 'Pending and Unconfirmed Orders Reconcile With Venue or Flag for Review',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Order reconciliation worker verified: a pending order fills and updates the position, a canceled order books its partial fill, a working order becomes SUBMITTED, and orders with no venue data or no venue ID are flagged for manual review.'
+          : `Order reconciliation worker test failed (${detail}).`
+      });
+    }
+
+    // UNIT TEST 40: SUBMITTED Status With Partial Fill Books Position
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const originalAdapter = globalVenueRegistry.getAdapter('polymarket');
+      const prevLiveSnapshot = globalPortfolio.getLiveSnapshot();
+      const prevLedgerSnapshot = globalDbPool.getLivePortfolio();
+      const prevTradingMode = globalPortfolio.getTradingMode();
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_RECON_SUBMITTED', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const stamp = Date.now();
+      const sym = `POLY:WORKER_SUBMITTED_FILL_${stamp}`;
+      const venueId = `worker-submitted-${stamp}`;
+      let venueReport: IVenueExecutionResult = {
+        success: true, venueOrderId: venueId, status: 'SUBMITTED', filledSize: 3, avgFillPrice: 0.4, feeUsd: 0,
+        message: 'working with partial fill', latencyMs: 1
+      };
+
+      const fakeAdapter: IVenueAdapter = {
+        venue: 'polymarket',
+        getName: () => 'Fake Submitted Fill Venue',
+        getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async () => ({
+          success: false, status: 'SUBMITTED', venueOrderId: venueId, filledSize: 0, avgFillPrice: 0, feeUsd: 0,
+          message: 'timeout; state unknown', latencyMs: 1
+        }),
+        cancelOrder: async () => ({ success: true, message: 'ok' }),
+        getOrderStatus: async (id) => id === venueId ? { ...venueReport } : null,
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+      globalVenueRegistry.register(fakeAdapter);
+
+      const worker = new OrderReconciliationWorker(3);
+      let passed = false;
+      let detail = '';
+      try {
+        const cashBefore = globalPortfolio.getLiveState().cashUsd;
+        const submit = await globalExecutionEngine.submitOrder({
+          symbol: sym, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', outcome: 'YES',
+          size: 10, price: 0.4, clientOrderId: `worker-submitted-${Math.random()}`
+        });
+        const orderFor = () => globalExecutionEngine.getOrders().filter(o => o.symbol === sym).slice(-1)[0];
+        const pendingBefore = submit.success === false && orderFor()?.status === 'PENDING' && orderFor()?.unconfirmed === true &&
+          orderFor()?.venueOrderId === venueId && !globalPortfolio.getPosition(sym, 'YES');
+
+        const tick1 = await worker.tick();
+        const order1 = orderFor();
+        const pos1 = globalPortfolio.getPosition(sym, 'YES');
+        const cash1 = globalPortfolio.getLiveState().cashUsd;
+        const firstOk = order1?.status === 'PARTIALLY_FILLED' && order1?.filledSize === 3 && order1?.avgFillPrice === 0.4 &&
+          order1?.unconfirmed === true && order1?.requiresManualReview === false &&
+          pos1?.size === 3 && pos1?.outcome === 'YES' &&
+          Math.abs(cash1 - (cashBefore - 1.2)) < 1e-6 && tick1.filled >= 1;
+
+        venueReport = { ...venueReport, filledSize: 5 };
+        await worker.tick();
+        const order2 = orderFor();
+        const pos2 = globalPortfolio.getPosition(sym, 'YES');
+        const cash2 = globalPortfolio.getLiveState().cashUsd;
+        const deltaOk = order2?.status === 'PARTIALLY_FILLED' && order2?.filledSize === 5 && order2?.unconfirmed === true &&
+          pos2?.size === 5 && Math.abs(cash2 - (cashBefore - 2.0)) < 1e-6;
+
+        venueReport = { ...venueReport, status: 'FILLED', filledSize: 10 };
+        await worker.tick();
+        const order3 = orderFor();
+        const pos3 = globalPortfolio.getPosition(sym, 'YES');
+        const cash3 = globalPortfolio.getLiveState().cashUsd;
+        const finalOk = order3?.status === 'FILLED' && order3?.filledSize === 10 && order3?.unconfirmed === false &&
+          order3?.requiresManualReview === false && pos3?.size === 10 && Math.abs(cash3 - (cashBefore - 4.0)) < 1e-6;
+        const fills = globalExecutionEngine.getFills().filter(f => f.symbol === sym);
+        const fillsOk = fills.length === 3 && Math.abs(fills.reduce((sum, f) => sum + f.size, 0) - 10) < 1e-9;
+
+        passed = pendingBefore && firstOk && deltaOk && finalOk && fillsOk;
+        detail = `pending=${pendingBefore}, first=${firstOk}, delta=${deltaOk}, final=${finalOk}, fills=${fillsOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        worker.stop();
+        if (originalAdapter) globalVenueRegistry.register(originalAdapter);
+        globalPortfolio.restoreLiveSnapshot(prevLiveSnapshot);
+        globalPortfolio.setTradingMode(prevTradingMode);
+        await globalDbPool.recordLivePortfolio(prevLedgerSnapshot);
+        globalOrchestrator.setMode('PAPER');
+        globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+        if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+        else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+      }
+
+      results.push({
+        category: 'Unit: Order Reconciliation',
+        name: 'SUBMITTED Status With Positive Fill Books Partial Position',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'SUBMITTED status with a positive filled size booked the partial fill, updated the position and cash for each delta only, kept the order unconfirmed while working, and marked it FILLED when the full size arrived.'
+          : `SUBMITTED partial fill reconciliation test failed (${detail}).`
+      });
+    }
+
+    // UNIT TEST 41: Restore Saved PENDING and Unconfirmed Orders at Startup
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const originalAdapter = globalVenueRegistry.getAdapter('polymarket');
+      const prevLiveSnapshot = globalPortfolio.getLiveSnapshot();
+      const prevLedgerSnapshot = globalDbPool.getLivePortfolio();
+      const prevTradingMode = globalPortfolio.getTradingMode();
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      if (globalPortfolio.getLiveState().cashUsd <= 0) {
+        globalPortfolio.depositCash(1000, 'USDC', '0xTEST_RESTORE_ORDERS', 'test', 'test_user', 'LIVE');
+      }
+      globalOrchestrator.setMode('LIVE');
+
+      const stamp = Date.now();
+      const pendingId = `ORD_RESTORE_PENDING_${stamp}`;
+      const partialId = `ORD_RESTORE_PARTIAL_${stamp}`;
+      const terminalId = `ORD_RESTORE_TERMINAL_${stamp}`;
+      const sym = `POLY:WORKER_RESTORED_${stamp}`;
+      const venueId = `worker-restored-${stamp}`;
+
+      const makeOrder = (id: string, patch: any = {}): any => ({
+        id,
+        clientOrderId: `cli-${id}`,
+        symbol: sym,
+        venue: 'polymarket',
+        direction: 'BUY',
+        orderType: 'LIMIT',
+        outcome: 'YES',
+        price: 0.5,
+        size: 4,
+        notionalUsd: 2,
+        filledSize: 0,
+        avgFillPrice: 0,
+        status: 'PENDING',
+        venueOrderId: venueId,
+        live: true,
+        unconfirmed: true,
+        reconciliationAttempts: 0,
+        algorithm: 'DIRECT',
+        reduceOnly: false,
+        postOnly: false,
+        maxSlippageBps: 50,
+        timestamp: stamp,
+        updatedAt: stamp,
+        strategyId: 'test',
+        feesPaidUsd: 0,
+        slippageIncurredBps: 0,
+        simulatedLatencyMs: 1,
+        ...patch
+      });
+
+      const savedPending = makeOrder(pendingId);
+      const savedPartial = makeOrder(partialId, { status: 'PARTIALLY_FILLED', unconfirmed: true, filledSize: 1, venueOrderId: `restored-partial-${stamp}` });
+      const savedTerminal = makeOrder(terminalId, { status: 'FILLED', unconfirmed: false, filledSize: 4, venueOrderId: `restored-terminal-${stamp}` });
+
+      const fakeAdapter: IVenueAdapter = {
+        venue: 'polymarket',
+        getName: () => 'Fake Restored Order Venue',
+        getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async () => ({ success: false, status: 'REJECTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'not used', latencyMs: 1 }),
+        cancelOrder: async () => ({ success: true, message: 'ok' }),
+        getOrderStatus: async (id) => id === venueId ? {
+          success: true, venueOrderId: id, status: 'FILLED', filledSize: 4, avgFillPrice: 0.5, feeUsd: 0, message: 'filled', latencyMs: 1
+        } : null,
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+      globalVenueRegistry.register(fakeAdapter);
+
+      const worker = new OrderReconciliationWorker(3);
+      let passed = false;
+      let detail = '';
+      try {
+        await globalDbPool.recordOrder(savedPending);
+        await globalDbPool.recordOrder(savedPartial);
+        await globalDbPool.recordOrder(savedTerminal);
+
+        const notInMemoryBefore = !globalExecutionEngine.getOrders().some(o => o.id === pendingId);
+        const ledgerHas = globalDbPool.getOrders();
+        const ledgerOk = ledgerHas.some(o => o.id === pendingId && o.status === 'PENDING') &&
+          ledgerHas.some(o => o.id === partialId && o.status === 'PARTIALLY_FILLED' && o.unconfirmed === true);
+
+        // Filter guard: only non-terminal PENDING or unconfirmed orders restore.
+        const freshEngine = new ExecutionEngine();
+        const freshRestored = freshEngine.restoreOrdersFromLedger([savedPending, savedPartial, savedTerminal]);
+        const filterOk = freshRestored.length === 2 &&
+          freshRestored.some(o => o.id === pendingId && o.unconfirmed === true && o.venueOrderId === venueId) &&
+          freshRestored.some(o => o.id === partialId && o.status === 'PARTIALLY_FILLED') &&
+          !freshRestored.some(o => o.id === terminalId);
+
+        // Startup path: restore from the ledger into the global engine.
+        const cashBefore = globalPortfolio.getLiveState().cashUsd;
+        const restored = globalExecutionEngine.restoreOrdersFromLedger(ledgerHas);
+        const restoredPending = restored.find(o => o.id === pendingId);
+        const restoreOk = restoredPending?.status === 'PENDING' && restoredPending?.unconfirmed === true &&
+          restoredPending?.venueOrderId === venueId &&
+          restored.some(o => o.id === partialId && o.status === 'PARTIALLY_FILLED') &&
+          !restored.some(o => o.id === terminalId) &&
+          globalExecutionEngine.getOrders().some(o => o.id === pendingId);
+
+        // Restoring again must not duplicate an order already in memory.
+        const restoredAgain = globalExecutionEngine.restoreOrdersFromLedger([savedPending]);
+        const noDupOk = !restoredAgain.some(o => o.id === pendingId);
+
+        // The worker now checks the restored order and books the venue fill.
+        const tick = await worker.tick();
+        const orderAfter = globalExecutionEngine.getOrders().find(o => o.id === pendingId);
+        const pos = globalPortfolio.getPosition(sym, 'YES');
+        const cashAfter = globalPortfolio.getLiveState().cashUsd;
+        const fillRecorded = globalExecutionEngine.getFills().some(f => f.orderId === pendingId && f.size === 4 && f.price === 0.5);
+        const workerOk = tick.checked >= 1 && tick.filled >= 1 &&
+          orderAfter?.status === 'FILLED' && orderAfter?.filledSize === 4 && orderAfter?.unconfirmed === false &&
+          orderAfter?.requiresManualReview === false && pos?.size === 4 &&
+          Math.abs(cashAfter - (cashBefore - 2.0)) < 1e-6 && fillRecorded;
+
+        passed = notInMemoryBefore && ledgerOk && filterOk && restoreOk && noDupOk && workerOk;
+        detail = `notInMemoryBefore=${notInMemoryBefore}, ledger=${ledgerOk}, filter=${filterOk}, restore=${restoreOk}, noDup=${noDupOk}, worker=${workerOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        worker.stop();
+        if (originalAdapter) globalVenueRegistry.register(originalAdapter);
+        globalPortfolio.restoreLiveSnapshot(prevLiveSnapshot);
+        globalPortfolio.setTradingMode(prevTradingMode);
+        await globalDbPool.recordLivePortfolio(prevLedgerSnapshot);
+        globalOrchestrator.setMode('PAPER');
+        globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+        if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+        else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+      }
+
+      results.push({
+        category: 'Unit: Order Reconciliation',
+        name: 'Saved PENDING and Unconfirmed Orders Restore at Startup and Reconcile',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Startup restore loaded saved PENDING and unconfirmed orders from the ledger, skipped terminal orders and duplicates, and the reconciliation worker filled a restored order and updated the position and cash.'
+          : `Startup order restore test failed (${detail}).`
+      });
+    }
+
+    // UNIT TEST 42: Operator Clear Flag Stops Re-Flagging
+    {
+      const start = performance.now();
+      const originalAdapter = globalVenueRegistry.getAdapter('polymarket');
+      const stamp = Date.now();
+      const flaggedId = `ORD_REVIEW_CLEAR_${stamp}`;
+      const sym = `POLY:REVIEW_CLEAR_${stamp}`;
+      const venueId = `review-clear-${stamp}`;
+
+      const flaggedOrder: any = {
+        id: flaggedId,
+        clientOrderId: `cli-${flaggedId}`,
+        symbol: sym,
+        venue: 'polymarket',
+        direction: 'BUY',
+        orderType: 'LIMIT',
+        outcome: 'YES',
+        price: 0.5,
+        size: 4,
+        notionalUsd: 2,
+        filledSize: 0,
+        avgFillPrice: 0,
+        status: 'PENDING',
+        venueOrderId: venueId,
+        live: true,
+        unconfirmed: true,
+        requiresManualReview: true,
+        reconciliationAttempts: 3,
+        reconciliationNote: '[MANUAL_REVIEW] Venue status query returned no data. Auto-check stopped after 3 attempts.',
+        algorithm: 'DIRECT',
+        reduceOnly: false,
+        postOnly: false,
+        maxSlippageBps: 50,
+        timestamp: stamp,
+        updatedAt: stamp,
+        strategyId: 'test',
+        feesPaidUsd: 0,
+        slippageIncurredBps: 0,
+        simulatedLatencyMs: 1
+      };
+
+      let statusChecks = 0;
+      const fakeAdapter: IVenueAdapter = {
+        venue: 'polymarket',
+        getName: () => 'Fake Review Clear Venue',
+        getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+        submitOrder: async () => ({ success: false, status: 'REJECTED', filledSize: 0, avgFillPrice: 0, feeUsd: 0, message: 'not used', latencyMs: 1 }),
+        cancelOrder: async () => ({ success: true, message: 'ok' }),
+        getOrderStatus: async (id) => {
+          if (id !== venueId) return null;
+          statusChecks++;
+          return { success: true, venueOrderId: venueId, status: 'FILLED', filledSize: 4, avgFillPrice: 0.5, feeUsd: 0, message: 'filled', latencyMs: 1 };
+        },
+        ping: async () => ({ alive: true, latencyMs: 1 })
+      };
+      globalVenueRegistry.register(fakeAdapter);
+
+      const worker = new OrderReconciliationWorker(3);
+      let passed = false;
+      let detail = '';
+      try {
+        await globalDbPool.recordOrder(flaggedOrder);
+        const restored = globalExecutionEngine.restoreOrdersFromLedger(globalDbPool.getOrders());
+        const restoredOk = restored.some(o => o.id === flaggedId && o.requiresManualReview === true);
+
+        const notFound = await globalExecutionEngine.clearManualReview(`ORD_MISSING_${stamp}`);
+        const notFoundOk = notFound.success === false && notFound.code === 'ORDER_NOT_FOUND' && notFound.message.includes('not found');
+
+        // Worker must skip an order while it is flagged.
+        await worker.tick();
+        const skippedWhileFlagged = statusChecks === 0;
+
+        const cleared = await globalExecutionEngine.clearManualReview(flaggedId);
+        const orderAfterClear = globalExecutionEngine.getOrders().find(o => o.id === flaggedId);
+        const clearOk = cleared.success === true && orderAfterClear?.requiresManualReview === false &&
+          orderAfterClear?.unconfirmed === false && orderAfterClear?.reconciliationPaused === true &&
+          (orderAfterClear?.reconciliationNote || '').includes('[MANUAL_REVIEW]') &&
+          (orderAfterClear?.reconciliationNote || '').includes('[CLEARED_BY_OPERATOR');
+
+        const again = await globalExecutionEngine.clearManualReview(flaggedId);
+        const notFlaggedOk = again.success === false && again.code === 'NOT_FLAGGED';
+
+        // After clearing, the worker must not check or re-flag the order.
+        await worker.tick();
+        const orderAfterTick = globalExecutionEngine.getOrders().find(o => o.id === flaggedId);
+        const workerSkipOk = statusChecks === 0 && orderAfterTick?.requiresManualReview === false &&
+          orderAfterTick?.reconciliationPaused === true && orderAfterTick?.status === 'PENDING';
+
+        const ledgerSaved = globalDbPool.getOrders().find(o => o.id === flaggedId);
+        const ledgerOk = ledgerSaved?.requiresManualReview === false && ledgerSaved?.reconciliationPaused === true &&
+          (ledgerSaved?.reconciliationNote || '').includes('[CLEARED_BY_OPERATOR');
+
+        // A cleared order must not come back at startup.
+        const freshEngine = new ExecutionEngine();
+        const freshRestored = freshEngine.restoreOrdersFromLedger(globalDbPool.getOrders());
+        const noRestoreOk = !freshRestored.some(o => o.id === flaggedId);
+
+        passed = restoredOk && notFoundOk && skippedWhileFlagged && clearOk && notFlaggedOk && workerSkipOk && ledgerOk && noRestoreOk;
+        detail = `restored=${restoredOk}, notFound=${notFoundOk}, skipped=${skippedWhileFlagged}, clear=${clearOk}, notFlagged=${notFlaggedOk}, workerSkip=${workerSkipOk}, ledger=${ledgerOk}, noRestore=${noRestoreOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        worker.stop();
+        if (originalAdapter) globalVenueRegistry.register(originalAdapter);
+      }
+
+      results.push({
+        category: 'Unit: Order Reconciliation',
+        name: 'Clearing a Manual Review Flag Persists and Stops Worker Checks',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Operator clear kept the original review note, added a cleared marker, paused auto-reconciliation, persisted the change to the ledger, skipped the order in worker ticks, and excluded it from startup restore.'
+          : `Manual review clear test failed (${detail}).`
       });
     }
 
