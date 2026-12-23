@@ -2786,6 +2786,120 @@ export class ComprehensiveTestSuite {
       });
     }
 
+    // UNIT TEST 43: Clear Manual Review Endpoint Over HTTP
+    {
+      const start = performance.now();
+      const prevToken = process.env.API_AUTH_TOKEN;
+      const stamp = Date.now();
+      const flaggedId = `ORD_HTTP_CLEAR_${stamp}`;
+      const missingId = `ORD_HTTP_MISSING_${stamp}`;
+      const token = 'http-clear-secret';
+      let httpServer: any = null;
+      let passed = false;
+      let detail = '';
+
+      try {
+        const now = Date.now();
+        const flaggedOrder: any = {
+          id: flaggedId,
+          clientOrderId: `cli-${flaggedId}`,
+          symbol: `POLY:HTTP_CLEAR_${stamp}`,
+          venue: 'polymarket',
+          direction: 'BUY',
+          orderType: 'LIMIT',
+          outcome: 'YES',
+          price: 0.5,
+          size: 10,
+          notionalUsd: 5,
+          filledSize: 0,
+          avgFillPrice: 0,
+          status: 'PENDING',
+          live: true,
+          unconfirmed: true,
+          requiresManualReview: true,
+          reconciliationAttempts: 3,
+          reconciliationNote: '[MANUAL_REVIEW] HTTP test flag. Auto-check stopped after 3 attempts.',
+          algorithm: 'DIRECT',
+          reduceOnly: false,
+          postOnly: false,
+          maxSlippageBps: 50,
+          timestamp: now,
+          updatedAt: now,
+          strategyId: 'test',
+          feesPaidUsd: 0,
+          slippageIncurredBps: 0,
+          simulatedLatencyMs: 1
+        };
+        await globalDbPool.recordOrder(flaggedOrder);
+        globalExecutionEngine.restoreOrdersFromLedger([flaggedOrder]);
+
+        // Hidden dynamic import keeps the server entry out of browser bundles.
+        const dynamicImport = new Function('specifier', 'return import(specifier)') as (specifier: string) => Promise<any>;
+        const { default: app } = await dynamicImport(`file://${encodeURI(process.cwd())}/server.ts`);
+        httpServer = app.listen(0, '127.0.0.1');
+        await new Promise<void>((resolve, reject) => {
+          httpServer.once('listening', () => resolve());
+          httpServer.once('error', reject);
+        });
+        const port = httpServer.address().port;
+        const post = (id: string, key?: string) => fetch(`http://127.0.0.1:${port}/api/orders/${encodeURIComponent(id)}/clear-manual-review`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(key ? { 'X-API-Key': key } : {}) },
+          body: '{}'
+        });
+
+        delete process.env.API_AUTH_TOKEN;
+        const res503 = await post(flaggedId);
+        const body503 = await res503.json().catch(() => ({}));
+        const ok503 = res503.status === 503 && body503.success === false && body503.error === 'API_AUTH_NOT_CONFIGURED';
+
+        process.env.API_AUTH_TOKEN = token;
+        const res401 = await post(flaggedId, 'wrong-token');
+        const body401 = await res401.json().catch(() => ({}));
+        const res401Missing = await post(flaggedId);
+        const ok401 = res401.status === 401 && body401.success === false && body401.error === 'API_AUTH_REQUIRED' && res401Missing.status === 401;
+
+        const res404 = await post(missingId, token);
+        const body404 = await res404.json().catch(() => ({}));
+        const ok404 = res404.status === 404 && body404.success === false && body404.code === 'ORDER_NOT_FOUND';
+
+        const stillFlagged = globalExecutionEngine.getOrders().find(o => o.id === flaggedId)?.requiresManualReview === true;
+
+        const res200 = await post(flaggedId, token);
+        const body200 = await res200.json().catch(() => ({}));
+        const orderAfter = globalExecutionEngine.getOrders().find(o => o.id === flaggedId);
+        const savedAfter = globalDbPool.getOrders().find(o => o.id === flaggedId);
+        const ok200 = res200.status === 200 && body200.success === true &&
+          orderAfter?.requiresManualReview === false && orderAfter?.reconciliationPaused === true &&
+          (orderAfter?.reconciliationNote || '').includes('[MANUAL_REVIEW]') &&
+          (orderAfter?.reconciliationNote || '').includes('[CLEARED_BY_OPERATOR') &&
+          savedAfter?.requiresManualReview === false;
+
+        const res409 = await post(flaggedId, token);
+        const body409 = await res409.json().catch(() => ({}));
+        const ok409 = res409.status === 409 && body409.success === false && body409.code === 'NOT_FLAGGED';
+
+        passed = ok503 && ok401 && ok404 && stillFlagged && ok200 && ok409;
+        detail = `503=${ok503}, 401=${ok401}, 404=${ok404}, stillFlagged=${stillFlagged}, 200=${ok200}, 409=${ok409}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        if (prevToken === undefined) delete process.env.API_AUTH_TOKEN;
+        else process.env.API_AUTH_TOKEN = prevToken;
+        if (httpServer) await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      }
+
+      results.push({
+        category: 'Unit: Order Reconciliation',
+        name: 'Clear Manual Review Endpoint Returns 200, 401, 404, 409, and 503 Over HTTP',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Clear endpoint verified over HTTP: it returned 503 without server token config, 401 for missing or wrong tokens, 404 for a missing order, 200 to clear the flag, and 409 on a second clear.'
+          : `Clear endpoint HTTP test failed (${detail}).`
+      });
+    }
+
     const passedCount = results.filter(r => r.passed).length;
     const failedCount = results.length - passedCount;
 

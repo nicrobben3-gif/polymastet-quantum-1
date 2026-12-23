@@ -393,9 +393,15 @@ async function bootstrapServer() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-bootstrapServer().catch((err) => {
-  globalLogger.error(`Server initialization failure: ${err.message}`);
-  process.exit(1);
-});
+// Start the server only when this file is the process entry point, so tests can import app.
+const isDirectRun = typeof process !== 'undefined' && Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isDirectRun) {
+  bootstrapServer().catch((err) => {
+    globalLogger.error(`Server initialization failure: ${err.message}`);
+    process.exit(1);
+  });
+}
 
 export default app;
