@@ -394,8 +394,7 @@ async function bootstrapServer() {
 }
 
 // Start the server only when this file is the process entry point, so tests can import app.
-const isDirectRun = typeof process !== 'undefined' && Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === __filename;
+const isDirectRun = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
 
 if (isDirectRun) {
   bootstrapServer().catch((err) => {

@@ -21,7 +21,7 @@ export interface IDbConfig {
 }
 
 // Browser-safe node helper detection without static Node imports
-function getNodeModules(): { fs: any; path: any } | null {
+function getNodeModules(): { fs: any; path: any; os: any } | null {
   if (typeof window === 'undefined' && typeof process !== 'undefined' && Boolean(process.versions?.node)) {
     try {
       // ESM servers (tsx, node) have no require in module scope. Use the Node builtin loader first.
@@ -29,14 +29,16 @@ function getNodeModules(): { fs: any; path: any } | null {
       if (typeof getBuiltin === 'function') {
         const fs = getBuiltin.call(process, 'node:fs');
         const path = getBuiltin.call(process, 'node:path');
-        if (fs && path) return { fs, path };
+        const os = getBuiltin.call(process, 'node:os');
+        if (fs && path && os) return { fs, path, os };
       }
       const g = globalThis as any;
       const nodeRequire = g.require;
       if (typeof nodeRequire === 'function') {
         return {
           fs: nodeRequire('fs'),
-          path: nodeRequire('path')
+          path: nodeRequire('path'),
+          os: nodeRequire('os')
         };
       }
     } catch {
@@ -50,6 +52,7 @@ export class DatabasePoolManager {
   private isConnected: boolean = true;
   private connectionString: string | null = null;
   private walFilePath: string = 'data/ledger.json';
+  private testLedgerDir: string | null = null;
   private inMemoryLedger: {
     orders: Map<string, any>;
     fills: Map<string, any>;
@@ -70,6 +73,43 @@ export class DatabasePoolManager {
     const url = (typeof process !== 'undefined' && process.env?.DATABASE_URL) || null;
     this.connectionString = url;
     this.initStorage();
+  }
+
+  /**
+   * Point this pool at a fresh temporary ledger file for test runs.
+   * Keeps tests from reading or writing the real data/ledger.json.
+   */
+  public useTemporaryLedger(): void {
+    const nodeMods = getNodeModules();
+    if (!nodeMods) return;
+    try {
+      const { fs, path, os } = nodeMods;
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polymaster-ledger-'));
+      this.testLedgerDir = tempDir;
+      this.walFilePath = path.join(tempDir, 'ledger.json');
+      this.clearInMemoryLedger();
+      process.once('exit', () => this.cleanupTemporaryLedger());
+    } catch {}
+  }
+
+  private cleanupTemporaryLedger(): void {
+    if (!this.testLedgerDir) return;
+    const dir = this.testLedgerDir;
+    this.testLedgerDir = null;
+    const nodeMods = getNodeModules();
+    if (!nodeMods) return;
+    try {
+      nodeMods.fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  private clearInMemoryLedger(): void {
+    this.inMemoryLedger.orders.clear();
+    this.inMemoryLedger.fills.clear();
+    this.inMemoryLedger.positions.clear();
+    this.inMemoryLedger.deposits.clear();
+    this.inMemoryLedger.audit = [];
+    this.inMemoryLedger.livePortfolio = null;
   }
 
   private initStorage(): void {

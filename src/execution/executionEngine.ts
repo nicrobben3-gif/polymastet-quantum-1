@@ -59,6 +59,12 @@ export class ExecutionEngine {
   // Concurrency & Idempotency guards
   private pendingSubmissions: Set<string> = new Set();
   private recentOrderHashes: Map<string, number> = new Map(); // Hash -> timestamp
+  private idSequence = 0;
+
+  private nextId(prefix: string): string {
+    this.idSequence++;
+    return `${prefix}_${Date.now()}_${this.idSequence}`;
+  }
 
   private isEnvLiveEnabled(): boolean {
     return typeof process !== 'undefined' && process.env?.LIVE_TRADING_ENABLED === 'true';
@@ -185,7 +191,7 @@ export class ExecutionEngine {
     }
     const marketPrice = params.price || 1.0;
     const notionalUsd = params.size * marketPrice;
-    const clientOrderId = params.clientOrderId || `CLI_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const clientOrderId = params.clientOrderId || this.nextId('CLI');
     const outcome: PredictionOutcome | undefined = params.outcome || (params.venue === 'polymarket' ? 'YES' : undefined);
 
     // Live order gate: any live intent requires LIVE_TRADING_ENABLED=true.
@@ -333,7 +339,7 @@ export class ExecutionEngine {
       }
 
       // Construct Order Object
-      const orderId = `ORD_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      const orderId = this.nextId('ORD');
       const newOrder: IOrder = {
         id: orderId,
         clientOrderId,
@@ -442,7 +448,7 @@ export class ExecutionEngine {
           const filledSize = Math.min(rawFilled, effectiveSize);
           const feeUsd = Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 0;
           const fill: IFill = {
-            id: `FILL_${venueRes.venueOrderId || Date.now()}`,
+            id: this.nextId('FILL'),
             orderId: newOrder.id,
             symbol: newOrder.symbol,
             venue: newOrder.venue,
@@ -564,7 +570,7 @@ export class ExecutionEngine {
         const feeUsd = Number((params.size * fillPrice * 0.0005).toFixed(4));
 
         const fill: IFill = {
-          id: `FILL_PAPER_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          id: this.nextId('FILL_PAPER'),
           orderId: newOrder.id,
           symbol: newOrder.symbol,
           venue: newOrder.venue,
@@ -658,7 +664,7 @@ export class ExecutionEngine {
     if (!(fillPrice > 0)) return 0;
 
     const fill: IFill = {
-      id: `FILL_RECON_${order.venueOrderId || order.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      id: this.nextId('FILL_RECON'),
       orderId: order.id,
       symbol: order.symbol,
       venue: order.venue,
@@ -795,9 +801,9 @@ export class ExecutionEngine {
       }
 
       const now = Date.now();
-      const clientOrderId = `EMERG_${now}_${Math.floor(Math.random() * 10000)}`;
+      const clientOrderId = this.nextId('EMERG');
       const closeOrder: IOrder = {
-        id: `ORD_${now}_${Math.floor(Math.random() * 1000)}`,
+        id: this.nextId('ORD'),
         clientOrderId,
         symbol: pos.symbol,
         venue: pos.venue,
@@ -887,7 +893,7 @@ export class ExecutionEngine {
       const feeUsd = Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 0;
       const finalStatus: OrderStatus = filledSize >= size - 1e-9 ? 'FILLED' : 'PARTIALLY_FILLED';
       const fill: IFill = {
-        id: `FILL_EMERG_${venueRes.venueOrderId || Date.now()}`,
+        id: this.nextId('FILL_EMERG'),
         orderId: closeOrder.id,
         symbol: pos.symbol,
         venue: pos.venue,

@@ -70,11 +70,24 @@ export interface IBacktestResult {
   };
 }
 
+// Seeded PRNG so each backtest run is reproducible.
+function createSeededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 export class BacktestingEngine {
   /**
    * Event-driven backtest simulation with fee modeling, spread, slippage, and Monte Carlo sampling.
    */
   public runBacktest(config: IBacktestConfig): IBacktestResult {
+    const random = createSeededRandom(0x5eed1234);
     let currentEquity = config.initialCapitalUsd;
     let highWaterMark = currentEquity;
     let maxDrawdownPct = 0;
@@ -151,8 +164,8 @@ export class BacktestingEngine {
 
     for (let i = 0; i < numTrades; i++) {
       const tradeTime = baseTimestamp + i * (90 * 86400 * 1000 / numTrades);
-      const isWin = Math.random() < baseWinRate;
-      const direction: 'LONG' | 'SHORT' = Math.random() > 0.4 ? 'LONG' : 'SHORT';
+      const isWin = random() < baseWinRate;
+      const direction: 'LONG' | 'SHORT' = random() > 0.4 ? 'LONG' : 'SHORT';
       
       const notional = currentEquity * 0.05; // 5% allocation per trade
       const entryPrice = 100 + Math.sin(i * 0.1) * 20;
@@ -169,14 +182,14 @@ export class BacktestingEngine {
       let exitReason: 'TAKE_PROFIT' | 'STOP_LOSS' | 'SIGNAL_FLIP' = 'TAKE_PROFIT';
 
       if (isWin) {
-        const returnPct = avgWinPct * (0.8 + Math.random() * 0.5);
+        const returnPct = avgWinPct * (0.8 + random() * 0.5);
         tradePnl = notional * returnPct - (feeUsd + slippageUsd);
         exitPrice = direction === 'LONG' ? entryPrice * (1 + returnPct) : entryPrice * (1 - returnPct);
         totalWins++;
         totalGrossProfits += Math.max(0, tradePnl);
         exitReason = 'TAKE_PROFIT';
       } else {
-        const lossPct = avgLossPct * (0.8 + Math.random() * 0.5);
+        const lossPct = avgLossPct * (0.8 + random() * 0.5);
         tradePnl = -notional * lossPct - (feeUsd + slippageUsd);
         exitPrice = direction === 'LONG' ? entryPrice * (1 - lossPct) : entryPrice * (1 + lossPct);
         totalGrossLosses += Math.abs(tradePnl);
@@ -205,7 +218,7 @@ export class BacktestingEngine {
         pnlPct: Number(((tradePnl / notional) * 100).toFixed(2)),
         feeUsd: Number(feeUsd.toFixed(2)),
         slippageUsd: Number(slippageUsd.toFixed(2)),
-        holdingPeriodHours: Math.floor(4 + Math.random() * 36),
+        holdingPeriodHours: Math.floor(4 + random() * 36),
         exitReason
       });
 
@@ -261,7 +274,11 @@ export class BacktestingEngine {
     // Monte Carlo Permutations
     const mcDrawdowns: number[] = [];
     for (let m = 0; m < Math.min(1000, config.monteCarloIterations); m++) {
-      const shuffled = [...trades].sort(() => Math.random() - 0.5);
+      const shuffled = [...trades];
+      for (let j = shuffled.length - 1; j > 0; j--) {
+        const k = Math.floor(random() * (j + 1));
+        [shuffled[j], shuffled[k]] = [shuffled[k], shuffled[j]];
+      }
       let simEquity = config.initialCapitalUsd;
       let simHwm = simEquity;
       let simMaxDd = 0;
