@@ -53,6 +53,9 @@ export class DatabasePoolManager {
   private connectionString: string | null = null;
   private walFilePath: string = 'data/ledger.json';
   private testLedgerDir: string | null = null;
+  private lastSavedAt: string | null = null;
+  private lastSaveError: string | null = null;
+  private failedSaves: number = 0;
   private inMemoryLedger: {
     orders: Map<string, any>;
     fills: Map<string, any>;
@@ -84,9 +87,13 @@ export class DatabasePoolManager {
     if (!nodeMods) return;
     try {
       const { fs, path, os } = nodeMods;
+      this.cleanupTemporaryLedger();
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polymaster-ledger-'));
       this.testLedgerDir = tempDir;
       this.walFilePath = path.join(tempDir, 'ledger.json');
+      this.lastSavedAt = null;
+      this.lastSaveError = null;
+      this.failedSaves = 0;
       this.clearInMemoryLedger();
       process.once('exit', () => this.cleanupTemporaryLedger());
     } catch {}
@@ -130,29 +137,30 @@ export class DatabasePoolManager {
     this.loadFromStorage();
   }
 
+  private applyLedgerData(data: any): void {
+    if (data.orders) {
+      for (const [k, v] of Object.entries(data.orders)) this.inMemoryLedger.orders.set(k, v);
+    }
+    if (data.fills) {
+      for (const [k, v] of Object.entries(data.fills)) this.inMemoryLedger.fills.set(k, v);
+    }
+    if (data.deposits) {
+      for (const [k, v] of Object.entries(data.deposits)) this.inMemoryLedger.deposits.set(k, v);
+    }
+    if (Array.isArray(data.audit)) {
+      this.inMemoryLedger.audit = data.audit;
+    }
+    if (data.livePortfolio && typeof data.livePortfolio === 'object') {
+      this.inMemoryLedger.livePortfolio = data.livePortfolio;
+    }
+  }
+
   private loadFromStorage(): void {
     // 1. Browser Environment (localStorage)
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
         const raw = window.localStorage.getItem('pm_wal_ledger');
-        if (raw) {
-          const data = JSON.parse(raw);
-          if (data.orders) {
-            for (const [k, v] of Object.entries(data.orders)) this.inMemoryLedger.orders.set(k, v);
-          }
-          if (data.fills) {
-            for (const [k, v] of Object.entries(data.fills)) this.inMemoryLedger.fills.set(k, v);
-          }
-          if (data.deposits) {
-            for (const [k, v] of Object.entries(data.deposits)) this.inMemoryLedger.deposits.set(k, v);
-          }
-          if (Array.isArray(data.audit)) {
-            this.inMemoryLedger.audit = data.audit;
-          }
-          if (data.livePortfolio && typeof data.livePortfolio === 'object') {
-            this.inMemoryLedger.livePortfolio = data.livePortfolio;
-          }
-        }
+        if (raw) this.applyLedgerData(JSON.parse(raw));
       } catch {}
       return;
     }
@@ -160,35 +168,38 @@ export class DatabasePoolManager {
     // 2. Node.js Environment (File system)
     const nodeMods = getNodeModules();
     if (nodeMods) {
-      try {
-        const { fs } = nodeMods;
-        if (fs.existsSync(this.walFilePath)) {
-          const raw = fs.readFileSync(this.walFilePath, 'utf-8');
-          const data = JSON.parse(raw);
-          if (data.orders) {
-            for (const [k, v] of Object.entries(data.orders)) this.inMemoryLedger.orders.set(k, v);
-          }
-          if (data.fills) {
-            for (const [k, v] of Object.entries(data.fills)) this.inMemoryLedger.fills.set(k, v);
-          }
-          if (data.deposits) {
-            for (const [k, v] of Object.entries(data.deposits)) this.inMemoryLedger.deposits.set(k, v);
-          }
-          if (Array.isArray(data.audit)) {
-            this.inMemoryLedger.audit = data.audit;
-          }
-          if (data.livePortfolio && typeof data.livePortfolio === 'object') {
-            this.inMemoryLedger.livePortfolio = data.livePortfolio;
-          }
-          globalLogger.info(`Restored durable ledger from ${this.walFilePath}: ${this.inMemoryLedger.orders.size} orders, ${this.inMemoryLedger.fills.size} fills, ${this.inMemoryLedger.livePortfolio?.positions?.length ?? 0} live positions.`);
+      const { fs } = nodeMods;
+      const backupPath = `${this.walFilePath}.bak`;
+      let data: any = null;
+      let source = this.walFilePath;
+
+      if (fs.existsSync(this.walFilePath)) {
+        try {
+          data = JSON.parse(fs.readFileSync(this.walFilePath, 'utf-8'));
+        } catch (err: any) {
+          globalLogger.warn(`Could not read WAL ledger from disk: ${err.message}`);
         }
-      } catch (err: any) {
-        globalLogger.warn(`Could not read WAL ledger from disk: ${err.message}`);
+      }
+
+      // If the main file is missing or unreadable, restore from the backup copy.
+      if (!data && fs.existsSync(backupPath)) {
+        try {
+          data = JSON.parse(fs.readFileSync(backupPath, 'utf-8'));
+          source = backupPath;
+          globalLogger.warn(`Restored WAL ledger from backup copy ${backupPath}.`);
+        } catch (err: any) {
+          globalLogger.warn(`Could not read WAL ledger backup from disk: ${err.message}`);
+        }
+      }
+
+      if (data) {
+        this.applyLedgerData(data);
+        globalLogger.info(`Restored durable ledger from ${source}: ${this.inMemoryLedger.orders.size} orders, ${this.inMemoryLedger.fills.size} fills, ${this.inMemoryLedger.livePortfolio?.positions?.length ?? 0} live positions.`);
       }
     }
   }
 
-  private flushToStorage(): void {
+  private flushToStorage(): boolean {
     const payload = {
       savedAt: new Date().toISOString(),
       orders: Object.fromEntries(this.inMemoryLedger.orders.entries()),
@@ -202,18 +213,50 @@ export class DatabasePoolManager {
     if (typeof window !== 'undefined' && window.localStorage) {
       try {
         window.localStorage.setItem('pm_wal_ledger', JSON.stringify(payload));
-      } catch {}
-      return;
+        this.markSaveSuccess();
+        return true;
+      } catch (err: any) {
+        this.markSaveFailure(err?.message || String(err), 'localStorage');
+        return false;
+      }
     }
 
     // 2. Node.js Environment (File system)
+    // Write a temp file, keep the old file as a backup, then rename the temp file over the ledger.
     const nodeMods = getNodeModules();
-    if (nodeMods) {
+    if (!nodeMods) return true;
+    const { fs } = nodeMods;
+    const tmpPath = `${this.walFilePath}.tmp`;
+    const backupPath = `${this.walFilePath}.bak`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
+      if (fs.existsSync(this.walFilePath)) {
+        if (fs.existsSync(backupPath)) fs.rmSync(backupPath, { force: true });
+        fs.renameSync(this.walFilePath, backupPath);
+      }
+      fs.renameSync(tmpPath, this.walFilePath);
+      this.markSaveSuccess();
+      return true;
+    } catch (err: any) {
       try {
-        const { fs } = nodeMods;
-        fs.writeFileSync(this.walFilePath, JSON.stringify(payload, null, 2), 'utf-8');
+        if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
       } catch {}
+      this.markSaveFailure(err?.message || String(err), this.walFilePath);
+      return false;
     }
+  }
+
+  private markSaveSuccess(): void {
+    this.lastSavedAt = new Date().toISOString();
+    this.lastSaveError = null;
+  }
+
+  private markSaveFailure(message: string, target: string): void {
+    const at = new Date().toISOString();
+    this.lastSaveError = `${message} (${at})`;
+    this.failedSaves++;
+    globalLogger.error(`[LEDGER_SAVE_FAILED] Could not save ledger to ${target}: ${message}`);
+    this.recordAudit('LEDGER_SAVE_FAILED', 'ERROR', 'DatabasePool', { target, error: message });
   }
 
   public async initialize(): Promise<{ success: boolean; mode: 'POSTGRES' | 'DURABLE_WAL'; message: string }> {
@@ -244,8 +287,7 @@ export class DatabasePoolManager {
   public async recordOrder(order: any): Promise<boolean> {
     this.inMemoryLedger.orders.set(order.id, { ...order, updatedAt: Date.now() });
     this.recordAudit('ORDER_RECORDED', 'INFO', 'ExecutionEngine', { orderId: order.id, symbol: order.symbol });
-    this.flushToStorage();
-    return true;
+    return this.flushToStorage();
   }
 
   public getOrders(): any[] {
@@ -255,22 +297,19 @@ export class DatabasePoolManager {
   public async recordFill(fill: any): Promise<boolean> {
     this.inMemoryLedger.fills.set(fill.id, { ...fill, createdAt: Date.now() });
     this.recordAudit('FILL_EXECUTED', 'INFO', 'ExecutionEngine', { fillId: fill.id, price: fill.price, size: fill.size });
-    this.flushToStorage();
-    return true;
+    return this.flushToStorage();
   }
 
   public async recordDeposit(deposit: any): Promise<boolean> {
     this.inMemoryLedger.deposits.set(deposit.id, { ...deposit, recordedAt: Date.now() });
     this.recordAudit('DEPOSIT_CONFIRMED', 'INFO', 'Treasury', { amountUsd: deposit.amountUsd, asset: deposit.asset });
-    this.flushToStorage();
-    return true;
+    return this.flushToStorage();
   }
 
   public async recordLivePortfolio(snapshot: IPersistedLivePortfolio | null): Promise<boolean> {
     if (!snapshot) {
       this.inMemoryLedger.livePortfolio = null;
-      this.flushToStorage();
-      return true;
+      return this.flushToStorage();
     }
     this.inMemoryLedger.livePortfolio = {
       ...JSON.parse(JSON.stringify(snapshot)),
@@ -280,8 +319,7 @@ export class DatabasePoolManager {
       cashUsd: snapshot.state?.cashUsd,
       positions: snapshot.positions?.length ?? 0
     });
-    this.flushToStorage();
-    return true;
+    return this.flushToStorage();
   }
 
   public getLivePortfolio(): IPersistedLivePortfolio | null {
@@ -306,14 +344,27 @@ export class DatabasePoolManager {
     return this.inMemoryLedger.audit.slice(0, limit);
   }
 
-  public getHealth(): { healthy: boolean; mode: string; storedOrders: number; storedFills: number; storedLivePositions: number; walPath: string } {
+  public getHealth(): {
+    healthy: boolean;
+    mode: string;
+    storedOrders: number;
+    storedFills: number;
+    storedLivePositions: number;
+    walPath: string;
+    lastSavedAt: string | null;
+    lastSaveError: string | null;
+    failedSaves: number;
+  } {
     return {
-      healthy: this.isConnected,
+      healthy: this.isConnected && this.lastSaveError === null,
       mode: this.connectionString ? 'POSTGRES' : 'DURABLE_WAL',
       storedOrders: this.inMemoryLedger.orders.size,
       storedFills: this.inMemoryLedger.fills.size,
       storedLivePositions: this.inMemoryLedger.livePortfolio?.positions?.length ?? 0,
-      walPath: this.walFilePath
+      walPath: this.walFilePath,
+      lastSavedAt: this.lastSavedAt,
+      lastSaveError: this.lastSaveError,
+      failedSaves: this.failedSaves
     };
   }
 }

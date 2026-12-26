@@ -128,12 +128,14 @@ app.get('/readyz', (_req: Request, res: Response) => {
       mode: status.mode,
       engineState: status.state,
       dbHealthy: dbHealth.healthy,
+      ledgerLastSavedAt: dbHealth.lastSavedAt,
       killSwitchActive: status.killSwitchActive
     });
   } else {
     res.status(503).json({
       status: 'unready',
-      reason: status.killSwitchActive ? 'KILL_SWITCH_ACTIVE' : 'DB_UNHEALTHY'
+      reason: status.killSwitchActive ? 'KILL_SWITCH_ACTIVE' : 'DB_UNHEALTHY',
+      ledgerSaveError: dbHealth.lastSaveError
     });
   }
 });

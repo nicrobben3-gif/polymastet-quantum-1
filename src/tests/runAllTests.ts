@@ -2876,6 +2876,120 @@ export class ComprehensiveTestSuite {
       });
     }
 
+    // UNIT TEST 44: Atomic ledger save and backup copy
+    {
+      const start = performance.now();
+      let passed = false;
+      let detail = '';
+      try {
+        const getBuiltin = (process as any).getBuiltinModule;
+        const fs = typeof getBuiltin === 'function' ? getBuiltin.call(process, 'node:fs') : null;
+        const path = typeof getBuiltin === 'function' ? getBuiltin.call(process, 'node:path') : null;
+        if (!fs || !path) throw new Error('node fs/path not available');
+
+        globalDbPool.useTemporaryLedger();
+        const wal = globalDbPool.getHealth().walPath;
+        const tmp = `${wal}.tmp`;
+        const bak = `${wal}.bak`;
+
+        const firstSaved = await globalDbPool.recordOrder({ id: 'ORD_ATOMIC_1', symbol: 'POLY:ATOMIC', status: 'SUBMITTED', size: 10 });
+        const firstContent = fs.existsSync(wal) ? fs.readFileSync(wal, 'utf-8') : '';
+        const firstOk = firstSaved && firstContent.includes('ORD_ATOMIC_1') && !fs.existsSync(tmp);
+
+        const secondSaved = await globalDbPool.recordOrder({ id: 'ORD_ATOMIC_2', symbol: 'POLY:ATOMIC', status: 'SUBMITTED', size: 10 });
+        const secondContent = fs.existsSync(wal) ? fs.readFileSync(wal, 'utf-8') : '';
+        const backupContent = fs.existsSync(bak) ? fs.readFileSync(bak, 'utf-8') : '';
+        const health = globalDbPool.getHealth();
+        const secondOk = secondSaved &&
+          secondContent.includes('ORD_ATOMIC_2') &&
+          backupContent.includes('ORD_ATOMIC_1') &&
+          !backupContent.includes('ORD_ATOMIC_2') &&
+          !fs.existsSync(tmp) &&
+          health.healthy === true &&
+          health.lastSaveError === null &&
+          typeof health.lastSavedAt === 'string';
+
+        passed = firstOk && secondOk;
+        detail = `first=${firstOk}, second=${secondOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      }
+      results.push({
+        category: 'Unit: Database & State Persistence',
+        name: 'Ledger Saves Atomically and Keeps One Backup Copy',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Ledger verified: each save writes a temp file, renames it over the ledger, keeps the previous file as one .bak copy, and leaves no temp file.'
+          : `Atomic ledger save test failed (${detail}).`
+      });
+    }
+
+    // UNIT TEST 45: Save failures are logged and surfaced
+    {
+      const start = performance.now();
+      let passed = false;
+      let detail = '';
+      let blockerDir: string | null = null;
+      try {
+        const getBuiltin = (process as any).getBuiltinModule;
+        const fs = typeof getBuiltin === 'function' ? getBuiltin.call(process, 'node:fs') : null;
+        const path = typeof getBuiltin === 'function' ? getBuiltin.call(process, 'node:path') : null;
+        if (!fs || !path) throw new Error('node fs/path not available');
+
+        globalDbPool.useTemporaryLedger();
+        const wal = globalDbPool.getHealth().walPath;
+        const dir = path.dirname(wal);
+        blockerDir = dir;
+        // Replace the ledger folder with a file so the next save must fail.
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.writeFileSync(dir, 'not-a-directory', 'utf-8');
+
+        const saved = await globalDbPool.recordOrder({ id: 'ORD_SAVE_FAIL', symbol: 'POLY:FAIL', status: 'SUBMITTED', size: 10 });
+        const health = globalDbPool.getHealth();
+        const auditFlagged = globalDbPool.getAuditTrail(20).some(a => a.eventType === 'LEDGER_SAVE_FAILED');
+        const failedOk = saved === false &&
+          health.healthy === false &&
+          typeof health.lastSaveError === 'string' && health.lastSaveError.length > 0 &&
+          health.failedSaves >= 1 &&
+          auditFlagged;
+
+        // Restore a clean folder, then confirm the next save clears the error without resetting the pool.
+        fs.rmSync(dir, { force: true });
+        fs.mkdirSync(dir, { recursive: true });
+        const recoveredSaved = await globalDbPool.recordOrder({ id: 'ORD_SAVE_RECOVER', symbol: 'POLY:OK', status: 'SUBMITTED', size: 10 });
+        const healthAfter = globalDbPool.getHealth();
+        const recoveredOk = recoveredSaved === true &&
+          healthAfter.healthy === true &&
+          healthAfter.lastSaveError === null;
+
+        passed = failedOk && recoveredOk;
+        detail = `failed=${failedOk}, recovered=${recoveredOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        if (blockerDir) {
+          try {
+            const getBuiltin = (process as any).getBuiltinModule;
+            const fs = typeof getBuiltin === 'function' ? getBuiltin.call(process, 'node:fs') : null;
+            if (fs && fs.existsSync(blockerDir) && !fs.statSync(blockerDir).isDirectory()) {
+              fs.rmSync(blockerDir, { force: true });
+              fs.mkdirSync(blockerDir, { recursive: true });
+            }
+          } catch {}
+        }
+      }
+      results.push({
+        category: 'Unit: Database & State Persistence',
+        name: 'Ledger Save Failure Is Logged, Audited, and Reported in Health',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Save failure verified: recordOrder returned false, health reported unhealthy with the error, an audit entry was added, and a later successful save cleared the error.'
+          : `Save failure test failed (${detail}).`
+      });
+    }
+
     const passedCount = results.filter(r => r.passed).length;
     const failedCount = results.length - passedCount;
 
