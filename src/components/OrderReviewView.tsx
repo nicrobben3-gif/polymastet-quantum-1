@@ -22,6 +22,8 @@ const labelClass = 'text-[10px] text-[#64748b] uppercase';
 
 export const OrderReviewView: React.FC = () => {
   const [flaggedOrders, setFlaggedOrders] = useState<IOrder[]>([]);
+  const [clearedOrders, setClearedOrders] = useState<IOrder[]>([]);
+  const [outcomeInputs, setOutcomeInputs] = useState<Record<string, { filledSize: string; avgFillPrice: string }>>({});
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [apiToken, setApiToken] = useState(() => {
@@ -42,9 +44,29 @@ export const OrderReviewView: React.FC = () => {
       const json = await res.json();
       if (!res.ok) throw new Error('Orders API not available');
       const orders: IOrder[] = Array.isArray(json) ? json : [];
-      setFlaggedOrders(orders.filter(order => order.requiresManualReview === true));
+      const flagged = orders.filter(order => order.requiresManualReview === true);
+      const cleared = orders.filter(order =>
+        order.reconciliationPaused === true &&
+        order.requiresManualReview !== true &&
+        !order.operatorOutcome
+      );
+      setFlaggedOrders(flagged);
+      setClearedOrders(cleared);
+      setOutcomeInputs(prev => {
+        const next = { ...prev };
+        for (const order of cleared) {
+          if (!next[order.id]) {
+            next[order.id] = {
+              filledSize: String(order.size),
+              avgFillPrice: String(order.avgFillPrice > 0 ? order.avgFillPrice : (order.price ?? ''))
+            };
+          }
+        }
+        return next;
+      });
     } catch {
       setFlaggedOrders([]);
+      setClearedOrders([]);
       setLoadError('The orders API is not reachable. Start the full app with npm start.');
     } finally {
       setLoading(false);
@@ -56,6 +78,48 @@ export const OrderReviewView: React.FC = () => {
     const timer = setInterval(() => void loadOrders(true), 10000);
     return () => clearInterval(timer);
   }, []);
+
+  const recordOutcome = async (order: IOrder, outcome: 'FILLED' | 'CANCELLED' | 'IGNORED') => {
+    const token = apiToken.trim();
+    if (!token) {
+      setFeedback({ ok: false, text: 'Enter the server API token to record an outcome.' });
+      return;
+    }
+    setBusyId(`${order.id}:${outcome}`);
+    setFeedback(null);
+    try {
+      const body: Record<string, unknown> = { outcome };
+      if (outcome === 'FILLED') {
+        const input = outcomeInputs[order.id];
+        const filledSize = Number(input?.filledSize);
+        const priceText = (input?.avgFillPrice ?? '').trim();
+        const avgFillPrice = priceText ? Number(priceText) : undefined;
+        if (!Number.isFinite(filledSize) || filledSize <= 0) {
+          throw new Error('Enter a filled size greater than 0.');
+        }
+        if (avgFillPrice !== undefined && (!Number.isFinite(avgFillPrice) || avgFillPrice <= 0)) {
+          throw new Error('Enter a positive fill price.');
+        }
+        body.filledSize = filledSize;
+        if (avgFillPrice !== undefined) body.avgFillPrice = avgFillPrice;
+      }
+      const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}/record-outcome`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': token, 'X-Operator-Source': 'order_review_ui' },
+        body: JSON.stringify(body)
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || `Record outcome failed (${res.status})`);
+      }
+      setFeedback({ ok: true, text: json.message || `Outcome ${outcome} recorded for order ${order.id}.` });
+      await loadOrders(true);
+    } catch (err: any) {
+      setFeedback({ ok: false, text: err?.message || 'Record outcome failed.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const clearFlag = async (orderId: string) => {
     const token = apiToken.trim();
@@ -143,7 +207,7 @@ export const OrderReviewView: React.FC = () => {
           />
         </div>
         <p className="text-[11px] text-[#64748b]">
-          Required to clear a flag. Sent as the X-API-Key header. It stays in this browser session only.
+          Required to clear a flag or record an outcome. Sent as the X-API-Key header. It stays in this browser session only.
         </p>
       </div>
 
@@ -238,6 +302,131 @@ export const OrderReviewView: React.FC = () => {
           </div>
         </div>
       ))}
+
+      {clearedOrders.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#10141e] border border-[#1b2230] p-4 rounded-xl">
+            <div>
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-blue-400" />
+                <span>Cleared Orders: Record Real Outcome</span>
+              </h3>
+              <p className="text-xs text-[#94a3b8] mt-0.5">
+                Record what happened at the venue. A filled outcome books the size so positions and cash match the venue.
+              </p>
+            </div>
+            <span className="text-[10px] font-mono font-bold px-2 py-1 rounded border bg-blue-950 text-blue-300 border-blue-800">
+              {clearedOrders.length} AWAITING OUTCOME
+            </span>
+          </div>
+
+          {clearedOrders.map(order => {
+            const input = outcomeInputs[order.id] || { filledSize: String(order.size), avgFillPrice: '' };
+            const inputClass = 'w-32 bg-[#0c0f17] border border-[#232d3f] rounded px-2 py-1 text-white text-xs focus:outline-none focus:border-blue-500/60';
+            const busy = busyId !== null;
+            return (
+              <div key={order.id} className="bg-[#10141e] border border-blue-800/60 rounded-xl p-4 space-y-3 font-mono text-xs">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-white font-bold text-sm">{order.symbol}</span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-blue-950 text-blue-300 border-blue-800">
+                      CLEARED
+                    </span>
+                    {order.outcome && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-[#1b2230] text-[#cbd5e1] border-[#2b3648]">
+                        {order.outcome}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-[#94a3b8]">
+                    Order {order.id} · Venue {order.venue} · {order.direction} {order.orderType} · Status {order.status} · Size / Filled {order.size} / {order.filledSize}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                  <div className={fieldClass}>
+                    <div className={labelClass}>Limit Price</div>
+                    <div className="text-white font-semibold mt-0.5">{formatUsd(order.price)}</div>
+                  </div>
+                  <div className={fieldClass}>
+                    <div className={labelClass}>Avg Fill Price</div>
+                    <div className="text-white font-semibold mt-0.5">{formatUsd(order.avgFillPrice)}</div>
+                  </div>
+                  <div className={fieldClass}>
+                    <div className={labelClass}>Venue Order ID</div>
+                    <div className="text-white font-semibold mt-0.5 break-all">{order.venueOrderId || 'none'}</div>
+                  </div>
+                  <div className={fieldClass}>
+                    <div className={labelClass}>Last Update</div>
+                    <div className="text-white font-semibold mt-0.5">{formatTime(order.updatedAt)}</div>
+                  </div>
+                </div>
+
+                <div className="bg-[#0c0f17] border border-[#1b2230] rounded-lg p-2.5">
+                  <div className="text-[10px] text-[#64748b] uppercase mb-1">Review Note</div>
+                  <p className="text-[#cbd5e1] whitespace-pre-wrap break-words">{order.reconciliationNote || '—'}</p>
+                </div>
+
+                <div className="flex flex-wrap items-end gap-3">
+                  <div>
+                    <label htmlFor={`outcome-size-${order.id}`} className={labelClass}>Total filled size</label>
+                    <input
+                      id={`outcome-size-${order.id}`}
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={input.filledSize}
+                      onChange={(e) => setOutcomeInputs(prev => ({
+                        ...prev,
+                        [order.id]: { ...input, filledSize: e.target.value }
+                      }))}
+                      className={inputClass}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={`outcome-price-${order.id}`} className={labelClass}>Avg fill price</label>
+                    <input
+                      id={`outcome-price-${order.id}`}
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={input.avgFillPrice}
+                      onChange={(e) => setOutcomeInputs(prev => ({
+                        ...prev,
+                        [order.id]: { ...input, avgFillPrice: e.target.value }
+                      }))}
+                      className={inputClass}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => void recordOutcome(order, 'FILLED')}
+                      disabled={busy}
+                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      {busyId === `${order.id}:FILLED` ? 'Saving…' : 'Record Filled'}
+                    </button>
+                    <button
+                      onClick={() => void recordOutcome(order, 'CANCELLED')}
+                      disabled={busy}
+                      className="px-3 py-1.5 bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white rounded text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      {busyId === `${order.id}:CANCELLED` ? 'Saving…' : 'Record Cancelled'}
+                    </button>
+                    <button
+                      onClick={() => void recordOutcome(order, 'IGNORED')}
+                      disabled={busy}
+                      className="px-3 py-1.5 bg-[#1b2230] hover:bg-[#243044] disabled:opacity-50 text-[#cbd5e1] border border-[#2b3648] rounded text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      {busyId === `${order.id}:IGNORED` ? 'Saving…' : 'Record Ignored'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

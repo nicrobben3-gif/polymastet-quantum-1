@@ -21,6 +21,7 @@ Sensitive POST endpoints (`POST /api/orders`, `POST /api/orders/:id/clear-manual
 - `POST /api/orders` - Submit new order (passes through Hard Risk Engine). For Polymarket, set optional `outcome` to `YES` or `NO` (default `YES`).
 - `DELETE /api/orders/:id` - Cancel specific order.
 - `POST /api/orders/:id/clear-manual-review` - Clear the manual review flag on an order after an operator has acted on it. The order stays in the ledger and auto-reconciliation is paused for it. Returns 404 if the order is not found and 409 if it is not flagged.
+- `POST /api/orders/:id/record-outcome` - Record the real outcome of a cleared order. Body: `{ "outcome": "FILLED" | "CANCELLED" | "IGNORED" }`. For `FILLED`, send `filledSize` (total filled size, greater than 0 and no more than the order size), and optionally `avgFillPrice` (default: the order average fill price or limit price) and `feeUsd`. The new fill size is booked so positions and cash match the venue. `CANCELLED` sets the order status to `CANCELED`. `IGNORED` leaves the status unchanged. All three pause auto-reconciliation and write a `RECORD_ORDER_OUTCOME` entry to the operator audit trail. Returns 400 for an invalid outcome, size, or price, 404 if the order is not found, and 409 if the order is not cleared or already has an outcome.
 
 ### Strategies & Signals
 - `GET /api/strategies` - Catalog of 16 strategies with status, weights, parameters, win rate, Sharpe.

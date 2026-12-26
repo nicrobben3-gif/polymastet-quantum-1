@@ -51,6 +51,8 @@ export interface IOrder {
   reconciliationAttempts?: number;
   lastReconciledAt?: number;
   reconciliationNote?: string;
+  operatorOutcome?: 'FILLED' | 'CANCELLED' | 'IGNORED';
+  operatorOutcomeAt?: number;
   algorithm: ExecutionAlgorithm;
   reduceOnly: boolean;
   postOnly: boolean;

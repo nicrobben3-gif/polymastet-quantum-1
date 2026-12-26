@@ -191,6 +191,27 @@ app.post('/api/orders/:id/clear-manual-review', apiRateLimiter(20, 10000), requi
   return res.status(result.code === 'ORDER_NOT_FOUND' ? 404 : 409).json(result);
 });
 
+app.post('/api/orders/:id/record-outcome', apiRateLimiter(20, 10000), requireApiToken, async (req: Request, res: Response) => {
+  const rawOutcome = String(req.body?.outcome || '').toUpperCase();
+  if (rawOutcome !== 'FILLED' && rawOutcome !== 'CANCELLED' && rawOutcome !== 'IGNORED') {
+    return res.status(400).json({ success: false, code: 'INVALID_OUTCOME', message: 'Outcome must be FILLED, CANCELLED, or IGNORED.' });
+  }
+  const result = await globalExecutionEngine.recordOperatorOutcome(
+    req.params.id,
+    rawOutcome,
+    {
+      filledSize: req.body?.filledSize !== undefined ? Number(req.body.filledSize) : undefined,
+      avgFillPrice: req.body?.avgFillPrice !== undefined ? Number(req.body.avgFillPrice) : undefined,
+      feeUsd: req.body?.feeUsd !== undefined ? Number(req.body.feeUsd) : undefined
+    },
+    getOperatorSource(req)
+  );
+  if (result.success) return res.json(result);
+  if (result.code === 'ORDER_NOT_FOUND') return res.status(404).json(result);
+  if (result.code === 'INVALID_FILLED_SIZE' || result.code === 'INVALID_PRICE') return res.status(400).json(result);
+  return res.status(409).json(result);
+});
+
 app.get('/api/operator-audit', (req: Request, res: Response) => {
   const rawLimit = Number(req.query.limit);
   const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 100;

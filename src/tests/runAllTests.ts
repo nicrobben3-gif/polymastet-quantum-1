@@ -3091,6 +3091,179 @@ export class ComprehensiveTestSuite {
       });
     }
 
+    // UNIT TEST 47: Record Real Outcome for a Cleared Order (FILLED, CANCELLED, IGNORED)
+    {
+      const start = performance.now();
+      const prevToken = process.env.API_AUTH_TOKEN;
+      const stamp = Date.now();
+      const token = 'http-outcome-secret';
+      const symF = `POLY:OUTCOME_FILLED_${stamp}`;
+      const symC = `POLY:OUTCOME_CANCELLED_${stamp}`;
+      const symI = `POLY:OUTCOME_IGNORED_${stamp}`;
+      const symB = `POLY:OUTCOME_BAD_${stamp}`;
+      const symU = `POLY:OUTCOME_UNCLEARED_${stamp}`;
+      const idF = `ORD_OUT_F_${stamp}`;
+      const idC = `ORD_OUT_C_${stamp}`;
+      const idI = `ORD_OUT_I_${stamp}`;
+      const idB = `ORD_OUT_B_${stamp}`;
+      const idU = `ORD_OUT_U_${stamp}`;
+      let httpServer: any = null;
+      let passed = false;
+      let detail = '';
+
+      try {
+        globalDbPool.useTemporaryLedger();
+        globalPortfolio.setTradingMode('PAPER');
+
+        const makeFlagged = (id: string, symbol: string): any => ({
+          id,
+          clientOrderId: `CLI_${id}`,
+          symbol,
+          venue: 'polymarket',
+          direction: 'BUY',
+          orderType: 'LIMIT',
+          outcome: 'YES',
+          price: 0.4,
+          size: 10,
+          notionalUsd: 4,
+          filledSize: 0,
+          avgFillPrice: 0,
+          status: 'PENDING',
+          live: false,
+          unconfirmed: true,
+          requiresManualReview: true,
+          reconciliationAttempts: 3,
+          reconciliationNote: '[MANUAL_REVIEW] Outcome test flag.',
+          algorithm: 'DIRECT',
+          reduceOnly: false,
+          postOnly: false,
+          maxSlippageBps: 50,
+          timestamp: stamp,
+          updatedAt: stamp,
+          strategyId: 'test',
+          feesPaidUsd: 0,
+          slippageIncurredBps: 0,
+          simulatedLatencyMs: 1
+        });
+
+        const ordersToTest = [
+          makeFlagged(idF, symF),
+          makeFlagged(idC, symC),
+          makeFlagged(idI, symI),
+          makeFlagged(idB, symB),
+          makeFlagged(idU, symU)
+        ];
+        for (const o of ordersToTest) await globalDbPool.recordOrder(o);
+        globalExecutionEngine.restoreOrdersFromLedger(ordersToTest);
+        for (const id of [idF, idC, idI, idB]) {
+          await globalExecutionEngine.clearManualReview(id, 'outcome-test-setup');
+        }
+
+        const cashBefore = globalPortfolio.getPaperState().cashUsd;
+
+        const dynamicImport = new Function('specifier', 'return import(specifier)') as (specifier: string) => Promise<any>;
+        const { default: app } = await dynamicImport(`file://${encodeURI(process.cwd())}/server.ts`);
+        httpServer = app.listen(0, '127.0.0.1');
+        await new Promise<void>((resolve, reject) => {
+          httpServer.once('listening', () => resolve());
+          httpServer.once('error', reject);
+        });
+        const port = httpServer.address().port;
+        const request = async (id: string, body: any, key?: string) => {
+          const res = await fetch(`http://127.0.0.1:${port}/api/orders/${encodeURIComponent(id)}/record-outcome`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(key ? { 'X-API-Key': key, 'X-Operator-Source': 'outcome-test-console' } : {})
+            },
+            body: JSON.stringify(body)
+          });
+          return { status: res.status, body: await res.json().catch(() => ({})) };
+        };
+
+        process.env.API_AUTH_TOKEN = token;
+        const r401 = await request(idF, { outcome: 'FILLED', filledSize: 4 });
+        const rFilled = await request(idF, { outcome: 'FILLED', filledSize: 4, avgFillPrice: 0.4, feeUsd: 0.05 }, token);
+        const rCancel = await request(idC, { outcome: 'CANCELLED' }, token);
+        const rIgnore = await request(idI, { outcome: 'IGNORED' }, token);
+        const rBadSize = await request(idB, { outcome: 'FILLED', filledSize: 99 }, token);
+        const rMissingSize = await request(idB, { outcome: 'FILLED' }, token);
+        const rBadOutcome = await request(idB, { outcome: 'BOGUS' }, token);
+        const rAgain = await request(idF, { outcome: 'CANCELLED' }, token);
+        const rMissing = await request(`ORD_OUT_MISSING_${stamp}`, { outcome: 'IGNORED' }, token);
+        const rNotCleared = await request(idU, { outcome: 'IGNORED' }, token);
+
+        const statusOk = r401.status === 401 &&
+          rFilled.status === 200 && rCancel.status === 200 && rIgnore.status === 200 &&
+          rBadSize.status === 400 && rBadSize.body.code === 'INVALID_FILLED_SIZE' &&
+          rMissingSize.status === 400 && rMissingSize.body.code === 'INVALID_FILLED_SIZE' &&
+          rBadOutcome.status === 400 && rBadOutcome.body.code === 'INVALID_OUTCOME' &&
+          rAgain.status === 409 && rAgain.body.code === 'ALREADY_RESOLVED' &&
+          rMissing.status === 404 && rMissing.body.code === 'ORDER_NOT_FOUND' &&
+          rNotCleared.status === 409 && rNotCleared.body.code === 'NOT_CLEARED';
+
+        const filledOrder = globalExecutionEngine.getOrders().find(o => o.id === idF);
+        const filledOk = filledOrder?.filledSize === 4 &&
+          filledOrder?.avgFillPrice === 0.4 &&
+          filledOrder?.status === 'PARTIALLY_FILLED' &&
+          filledOrder?.operatorOutcome === 'FILLED' &&
+          filledOrder?.requiresManualReview === false &&
+          filledOrder?.reconciliationPaused === true &&
+          (filledOrder?.reconciliationNote || '').includes('[OPERATOR_OUTCOME FILLED');
+
+        const fills = globalExecutionEngine.getFills().filter(f => f.orderId === idF);
+        const fillOk = fills.length === 1 && fills[0].size === 4 &&
+          Math.abs(fills[0].price - 0.4) < 1e-9 && Math.abs(fills[0].feeUsd - 0.05) < 1e-9;
+
+        const cashAfter = globalPortfolio.getPaperState().cashUsd;
+        const expectedCash = cashBefore - (4 * 0.4 + 0.05);
+        const cashOk = Math.abs(cashAfter - expectedCash) < 1e-6;
+        const positions = globalPortfolio.getPositions();
+        const posF = positions.find(p => p.symbol === symF);
+        const posOk = posF?.size === 4 && Math.abs((posF?.entryPrice || 0) - 0.4) < 1e-9 &&
+          !positions.some(p => p.symbol === symC) && !positions.some(p => p.symbol === symI);
+
+        const cancelledOrder = globalExecutionEngine.getOrders().find(o => o.id === idC);
+        const cancelledOk = cancelledOrder?.status === 'CANCELED' &&
+          cancelledOrder?.filledSize === 0 && cancelledOrder?.operatorOutcome === 'CANCELLED' &&
+          (cancelledOrder?.reconciliationNote || '').includes('[OPERATOR_OUTCOME CANCELLED');
+        const ignoredOrder = globalExecutionEngine.getOrders().find(o => o.id === idI);
+        const ignoredOk = ignoredOrder?.status === 'PENDING' &&
+          ignoredOrder?.operatorOutcome === 'IGNORED' && ignoredOrder?.reconciliationPaused === true &&
+          (ignoredOrder?.reconciliationNote || '').includes('[OPERATOR_OUTCOME IGNORED');
+        const badOrder = globalExecutionEngine.getOrders().find(o => o.id === idB);
+        const badOk = badOrder?.operatorOutcome === undefined && badOrder?.filledSize === 0;
+
+        const ledgerSaved = globalDbPool.getOrders().find(o => o.id === idF);
+        const ledgerOk = ledgerSaved?.filledSize === 4 && ledgerSaved?.operatorOutcome === 'FILLED';
+        const audit = globalDbPool.getOperatorAudit(100).filter(e =>
+          e.action === 'RECORD_ORDER_OUTCOME' && e.source === 'outcome-test-console'
+        );
+        const auditOk = ['FILLED', 'CANCELLED', 'IGNORED'].every(outcome =>
+          audit.some(e => e.payload?.outcome === outcome)
+        );
+
+        passed = statusOk && filledOk && fillOk && cashOk && posOk && cancelledOk && ignoredOk && badOk && ledgerOk && auditOk;
+        detail = `status=${statusOk}, filled=${filledOk}, fill=${fillOk}, cash=${cashOk}, pos=${posOk}, cancelled=${cancelledOk}, ignored=${ignoredOk}, bad=${badOk}, ledger=${ledgerOk}, audit=${auditOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        if (prevToken === undefined) delete process.env.API_AUTH_TOKEN;
+        else process.env.API_AUTH_TOKEN = prevToken;
+        if (httpServer) await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      }
+
+      results.push({
+        category: 'Unit: Order Reconciliation',
+        name: 'Cleared Order Records Real Outcome and Updates Positions and Cash',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Operator outcome verified: FILLED booked the new size, fee, cash, and position; CANCELLED set CANCELED; IGNORED left status unchanged; bad sizes, bad outcomes, unresolved orders, and repeats were rejected; and each outcome was saved and audited.'
+          : `Operator outcome test failed (${detail}).`
+      });
+    }
+
     const passedCount = results.filter(r => r.passed).length;
     const failedCount = results.length - passedCount;
 

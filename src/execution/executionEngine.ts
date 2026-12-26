@@ -659,6 +659,108 @@ export class ExecutionEngine {
   }
 
   /**
+   * Records the real outcome of a cleared order: FILLED with a size, CANCELLED,
+   * or IGNORED. A filled outcome books the new fill size so positions and cash
+   * match the venue.
+   */
+  public async recordOperatorOutcome(
+    orderId: string,
+    outcome: 'FILLED' | 'CANCELLED' | 'IGNORED',
+    params: { filledSize?: number; avgFillPrice?: number; feeUsd?: number } = {},
+    source = 'api'
+  ): Promise<{
+    success: boolean;
+    code?: 'ORDER_NOT_FOUND' | 'NOT_CLEARED' | 'ALREADY_RESOLVED' | 'INVALID_FILLED_SIZE' | 'INVALID_PRICE';
+    message: string;
+  }> {
+    const order = this.orders.get(orderId);
+    if (!order) {
+      return { success: false, code: 'ORDER_NOT_FOUND', message: `Order ${orderId} was not found.` };
+    }
+    if (order.requiresManualReview === true || order.reconciliationPaused !== true) {
+      return {
+        success: false,
+        code: 'NOT_CLEARED',
+        message: `Order ${orderId} is not cleared. Clear the manual review flag before recording an outcome.`
+      };
+    }
+    if (order.operatorOutcome) {
+      return {
+        success: false,
+        code: 'ALREADY_RESOLVED',
+        message: `Order ${orderId} already has a recorded outcome (${order.operatorOutcome}).`
+      };
+    }
+
+    const now = new Date().toISOString();
+    const priorNote = (order.reconciliationNote || '').trim();
+    const addNote = (suffix: string) => `${priorNote ? `${priorNote} ` : ''}${suffix}`;
+    let appliedFeeUsd = 0;
+    let nextStatus: OrderStatus | null = null;
+    let noteDetail: string = outcome;
+
+    if (outcome === 'FILLED') {
+      const targetSize = Number(params.filledSize);
+      if (!Number.isFinite(targetSize) || targetSize <= 0 || targetSize > order.size + 1e-9) {
+        return {
+          success: false,
+          code: 'INVALID_FILLED_SIZE',
+          message: `Filled size must be greater than 0 and no more than the order size (${order.size}).`
+        };
+      }
+      if (targetSize < order.filledSize - 1e-9) {
+        return {
+          success: false,
+          code: 'INVALID_FILLED_SIZE',
+          message: `Filled size (${targetSize}) is less than the size already booked (${order.filledSize}).`
+        };
+      }
+      const rawPrice = Number(params.avgFillPrice);
+      const fillPrice = Number.isFinite(rawPrice) && rawPrice > 0
+        ? rawPrice
+        : (order.avgFillPrice > 0 ? order.avgFillPrice : Number(order.price));
+      if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
+        return {
+          success: false,
+          code: 'INVALID_PRICE',
+          message: 'A positive fill price is required to book a filled outcome.'
+        };
+      }
+      const rawFee = Number(params.feeUsd);
+      appliedFeeUsd = Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 0;
+      await this.applyReconciledFill(order, targetSize, fillPrice, appliedFeeUsd);
+      nextStatus = order.filledSize >= order.size - 1e-9 ? 'FILLED' : 'PARTIALLY_FILLED';
+      noteDetail = `FILLED ${order.filledSize}/${order.size} @ $${fillPrice}`;
+    } else if (outcome === 'CANCELLED') {
+      nextStatus = 'CANCELED';
+    }
+
+    const patch: Partial<IOrder> = {
+      unconfirmed: false,
+      requiresManualReview: false,
+      reconciliationPaused: true,
+      operatorOutcome: outcome,
+      operatorOutcomeAt: Date.now(),
+      reconciliationNote: addNote(`[OPERATOR_OUTCOME ${noteDetail} ${now}]`)
+    };
+    if (nextStatus) patch.status = nextStatus;
+    await this.applyReconciledOrderState(order, patch);
+    globalLogger.info(`[ORDER_RECONCILIATION] Operator recorded ${outcome} outcome: ${order.venue} ${order.symbol} order=${order.id} size=${order.filledSize}/${order.size} status=${order.status}.`);
+
+    globalDbPool.recordOperatorAction('RECORD_ORDER_OUTCOME', source, {
+      orderId,
+      venue: order.venue,
+      symbol: order.symbol,
+      outcome,
+      filledSize: order.filledSize,
+      orderSize: order.size,
+      status: order.status,
+      feeUsd: appliedFeeUsd
+    });
+    return { success: true, message: `Outcome ${outcome} recorded for order ${orderId} (${order.filledSize}/${order.size} filled, status ${order.status}).` };
+  }
+
+  /**
    * Books only the newly reported portion of a reconciled fill and updates
    * the live or paper portfolio for that delta.
    */
