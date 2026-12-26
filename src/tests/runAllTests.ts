@@ -3264,6 +3264,182 @@ export class ComprehensiveTestSuite {
       });
     }
 
+    // UNIT TEST 48: Kill Switch Retries Failed Live Position Closes and Keeps Close-Failed Mark
+    {
+      const start = performance.now();
+      const prevLiveEnv = process.env.LIVE_TRADING_ENABLED;
+      const prevEngineLive = globalExecutionEngine.isLiveMode();
+      const prevState = (globalOrchestrator as any).state;
+      const prevDelay = (globalOrchestrator as any).closeRetryDelayMs;
+      const prevMax = (globalOrchestrator as any).closeRetryMaxAttempts;
+      const originalPoly = globalVenueRegistry.getAdapter('polymarket');
+      const liveMarkets = (globalLiveVenueFeed as any).liveMarkets as Map<string, any>;
+      const livePosMap = (globalPortfolio as any).livePositions as Map<string, any>;
+      const savedPositions = new Map(livePosMap);
+      let passed = false;
+      let detail = '';
+
+      const stamp = Date.now();
+      const retrySym = `POLY:RETRY_CLOSE_${stamp}`;
+      const failSym = `POLY:RETRY_KEEP_${stamp}`;
+      let seq = 0;
+      const closeTimes: Record<string, number[]> = {};
+      let fakePoly: IVenueAdapter | null = null;
+
+      process.env.LIVE_TRADING_ENABLED = 'true';
+      try {
+        if (globalPortfolio.getLiveState().cashUsd <= 0) {
+          globalPortfolio.depositCash(1000, 'USDC', `0xTEST_RETRY_${stamp}`, 'test', 'test_user', 'LIVE');
+        }
+        globalOrchestrator.setMode('LIVE');
+        (globalOrchestrator as any).closeRetryDelayMs = 120;
+        (globalOrchestrator as any).closeRetryMaxAttempts = 3;
+        livePosMap.clear();
+
+        const makeQuote = (symbol: string, bid: number) => ({
+          id: `${symbol}-YES`, symbol, venue: 'polymarket', assetType: 'prediction',
+          baseAsset: 'YES', quoteAsset: 'USDC', bid, ask: Number((bid + 0.02).toFixed(2)),
+          lastPrice: Number((bid + 0.01).toFixed(2)), midPrice: Number((bid + 0.01).toFixed(2)),
+          volume24h: 1000, spreadBps: 20, depthLiquidityUsd: 5000, timestamp: Date.now(), contractOutcome: 'YES'
+        });
+        liveMarkets.set(`${retrySym}:YES`, makeQuote(retrySym, 0.42));
+        liveMarkets.set(`${failSym}:YES`, makeQuote(failSym, 0.42));
+
+        fakePoly = {
+          venue: 'polymarket',
+          getName: () => 'Fake Retry Polymarket',
+          getCredentialsStatus: () => ({ venue: 'polymarket', configured: true, missingVariables: [], endpoint: 'fake', isTestnet: true }),
+          submitOrder: async (order) => {
+            if (order.reduceOnly) {
+              if (!closeTimes[order.symbol]) closeTimes[order.symbol] = [];
+              closeTimes[order.symbol].push(Date.now());
+              const n = closeTimes[order.symbol].length;
+              if (order.symbol === failSym || n === 1) {
+                return {
+                  success: false,
+                  venueOrderId: `fake-retry-close-${++seq}`,
+                  status: 'REJECTED',
+                  filledSize: 0,
+                  avgFillPrice: 0,
+                  feeUsd: 0,
+                  message: order.symbol === failSym ? 'fake close always rejected' : 'fake first close rejected',
+                  latencyMs: 1
+                };
+              }
+              return {
+                success: true,
+                venueOrderId: `fake-retry-close-${++seq}`,
+                status: 'FILLED',
+                filledSize: order.size,
+                avgFillPrice: order.price!,
+                feeUsd: 0,
+                message: 'filled',
+                latencyMs: 1
+              };
+            }
+            return {
+              success: true,
+              venueOrderId: `fake-open-${++seq}`,
+              status: 'FILLED',
+              filledSize: order.size,
+              avgFillPrice: order.price!,
+              feeUsd: 0,
+              message: 'filled',
+              latencyMs: 1
+            };
+          },
+          cancelOrder: async () => ({ success: true, message: 'ok' }),
+          getOrderStatus: async () => null,
+          ping: async () => ({ alive: true, latencyMs: 1 })
+        };
+        globalVenueRegistry.register(fakePoly);
+
+        const openedRetry = await globalExecutionEngine.submitOrder({
+          symbol: retrySym, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', outcome: 'YES',
+          size: 10, price: 0.5, clientOrderId: `retry-open-1-${stamp}`
+        });
+        const openedFail = await globalExecutionEngine.submitOrder({
+          symbol: failSym, venue: 'polymarket', direction: 'BUY', orderType: 'LIMIT', outcome: 'YES',
+          size: 10, price: 0.5, clientOrderId: `retry-open-2-${stamp}`
+        });
+
+        await globalOrchestrator.setKillSwitch(true);
+
+        const afterEngage = globalPortfolio.getLivePositions();
+        const retryPos1 = afterEngage.find(p => p.symbol === retrySym);
+        const failPos1 = afterEngage.find(p => p.symbol === failSym);
+        const markedAfterEngage = retryPos1?.closeFailed === true && retryPos1?.closeAttempts === 1 &&
+          failPos1?.closeFailed === true && failPos1?.closeAttempts === 1 &&
+          typeof failPos1?.closeFailureReason === 'string' && typeof failPos1?.closeFailedAt === 'number';
+        const logsAfterEngage = globalOrchestrator.getLogs().map(l => l.message);
+        const failedLogged = logsAfterEngage.some(m => m.includes('EMERGENCY_CLOSE_FAILED') && m.includes(retrySym)) &&
+          logsAfterEngage.some(m => m.includes('EMERGENCY_CLOSE_FAILED') && m.includes(failSym));
+        const savedSnap = globalDbPool.getLivePortfolio();
+        const snapshotMarked = savedSnap?.positions?.some(p => p.symbol === failSym && p.closeFailed === true) === true;
+
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline) {
+          const ps = globalPortfolio.getLivePositions();
+          const r = ps.find(p => p.symbol === retrySym);
+          const f = ps.find(p => p.symbol === failSym);
+          if (!r && (f?.closeAttempts ?? 0) >= 3) break;
+          await new Promise(resolve => setTimeout(resolve, 15));
+        }
+
+        const finalPositions = globalPortfolio.getLivePositions();
+        const retryGone = !finalPositions.some(p => p.symbol === retrySym);
+        const failFinal = finalPositions.find(p => p.symbol === failSym);
+        const keepMarked = failFinal?.closeFailed === true && failFinal?.closeAttempts === 3 &&
+          typeof failFinal?.closeFailureReason === 'string';
+        const retryTimes = closeTimes[retrySym] || [];
+        const failTimes = closeTimes[failSym] || [];
+        const gapOk = retryTimes.length === 2 && (retryTimes[1] - retryTimes[0]) >= 80;
+        const attemptsOk = failTimes.length === 3 && (failTimes[1] - failTimes[0]) >= 80 && (failTimes[2] - failTimes[1]) >= 80;
+        const retryClosedOk = retryGone && globalExecutionEngine.getOrders().some(o =>
+          o.symbol === retrySym && o.strategyId === 'emergency_kill_switch' && o.status === 'FILLED' && o.reduceOnly === true
+        );
+        const retryLogged = globalOrchestrator.getLogs().map(l => l.message).some(m =>
+          m.includes('EMERGENCY_CLOSE_RETRY_FAILED') && m.includes(failSym)
+        );
+
+        // Confirm that retries stop at the attempt limit and the mark stays.
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const failFinalAfter = globalPortfolio.getLivePositions().find(p => p.symbol === failSym);
+        const stoppedOk = (closeTimes[failSym] || []).length === 3 &&
+          failFinalAfter?.closeFailed === true && failFinalAfter?.closeAttempts === 3;
+
+        passed = openedRetry.success && openedFail.success && markedAfterEngage && failedLogged && snapshotMarked &&
+          retryGone && keepMarked && gapOk && attemptsOk && retryClosedOk && retryLogged && stoppedOk;
+        detail = `open=${openedRetry.success}/${openedFail.success}, marked=${markedAfterEngage}, logged=${failedLogged}, snapshot=${snapshotMarked}, retryGone=${retryGone}, keepMarked=${keepMarked}, gap=${gapOk}, attempts=${attemptsOk}, retryClosed=${retryClosedOk}, retryLogged=${retryLogged}, stopped=${stoppedOk}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        await globalOrchestrator.setKillSwitch(false);
+        if (originalPoly) globalVenueRegistry.register(originalPoly);
+        livePosMap.clear();
+        for (const [key, value] of savedPositions) livePosMap.set(key, value);
+        liveMarkets.delete(`${retrySym}:YES`);
+        liveMarkets.delete(`${failSym}:YES`);
+        (globalOrchestrator as any).closeRetryDelayMs = prevDelay;
+        (globalOrchestrator as any).closeRetryMaxAttempts = prevMax;
+        globalOrchestrator.setMode('PAPER');
+        globalExecutionEngine.setLiveTradingEnabled(prevEngineLive);
+        (globalOrchestrator as any).state = prevState;
+        if (prevLiveEnv === undefined) delete process.env.LIVE_TRADING_ENABLED;
+        else process.env.LIVE_TRADING_ENABLED = prevLiveEnv;
+      }
+
+      results.push({
+        category: 'Failure: Safety & Emergency Systems',
+        name: 'Kill Switch Retries Failed Live Closes and Keeps the Close-Failed Mark',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Kill switch close retry verified: failed live closes were marked close failed and saved, a delayed retry flattened the recoverable position, retries stopped at the attempt limit for a position that kept failing, and the close-failed mark stayed on the open position.'
+          : `Kill switch close retry test failed (${detail}).`
+      });
+    }
+
     const passedCount = results.filter(r => r.passed).length;
     const failedCount = results.length - passedCount;
 

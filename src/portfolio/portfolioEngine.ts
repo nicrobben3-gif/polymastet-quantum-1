@@ -215,7 +215,11 @@ export class PortfolioEngine {
           updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now(),
           accumulatedFundingUsd: Number.isFinite(Number(raw.accumulatedFundingUsd)) ? Number(raw.accumulatedFundingUsd) : 0,
           peakPrice: Number.isFinite(Number(raw.peakPrice)) ? Number(raw.peakPrice) : currentPrice,
-          peakPnlPct: Number.isFinite(Number(raw.peakPnlPct)) ? Number(raw.peakPnlPct) : 0
+          peakPnlPct: Number.isFinite(Number(raw.peakPnlPct)) ? Number(raw.peakPnlPct) : 0,
+          closeFailed: raw.closeFailed === true ? true : undefined,
+          closeFailureReason: typeof raw.closeFailureReason === 'string' ? raw.closeFailureReason : undefined,
+          closeFailedAt: Number.isFinite(Number(raw.closeFailedAt)) ? Number(raw.closeFailedAt) : undefined,
+          closeAttempts: Number.isFinite(Number(raw.closeAttempts)) ? Number(raw.closeAttempts) : undefined
         });
       }
     }
@@ -225,6 +229,22 @@ export class PortfolioEngine {
 
   public setLivePosition(pos: IPosition): void {
     this.livePositions.set(positionKey(pos.symbol, pos.venue, pos.outcome), pos);
+  }
+
+  /**
+   * Marks a live position as failed to close during the kill switch so the UI
+   * keeps it visible until it is flat.
+   */
+  public markLivePositionCloseFailed(symbol: string, venue: VenueId, outcome: PredictionOutcome | undefined, reason: string): IPosition | null {
+    const pos = this.livePositions.get(positionKey(symbol, venue, outcome));
+    if (!pos) return null;
+    pos.closeFailed = true;
+    pos.closeFailureReason = reason;
+    pos.closeFailedAt = Date.now();
+    pos.closeAttempts = (pos.closeAttempts ?? 0) + 1;
+    pos.updatedAt = Date.now();
+    this.persistLiveState();
+    return pos;
   }
 
   public removeLivePosition(symbol: string, venue: VenueId, outcome?: PredictionOutcome): boolean {

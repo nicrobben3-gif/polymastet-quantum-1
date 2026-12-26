@@ -16,6 +16,7 @@ import { globalLiveVenueFeed } from '../data/liveVenueFeed';
 import { ITradingSignal } from '../types/signal';
 import { IMarketData, IOrderBook } from '../types/market';
 import { IOrder, IFill } from '../types/execution';
+import { IPosition } from '../types/portfolio';
 import { IRiskEvent } from '../types/risk';
 import { globalDbPool } from '../db/dbPool';
 
@@ -30,6 +31,11 @@ export class MasterOrchestrator {
   private logs: { timestamp: number; level: 'INFO' | 'WARN' | 'ERROR'; message: string }[] = [];
   private listeners: (() => void)[] = [];
   private emergencyTask: Promise<void> | null = null;
+  private closeRetryTimer: any = null;
+  private closeRetryRunning = false;
+  // Delay and attempt limit for retrying failed live position closes while the kill switch is active.
+  public closeRetryDelayMs = 2000;
+  public closeRetryMaxAttempts = 4;
 
   constructor() {
     this.log('INFO', 'Master Orchestrator initialized.');
@@ -297,6 +303,7 @@ export class MasterOrchestrator {
       this.notify();
       return this.runEmergencyShutdown();
     }
+    this.clearCloseRetryTimer();
     globalRiskEngine.setKillSwitch(false);
     this.state = 'STOPPED';
     this.log('INFO', 'Kill switch cleared. Bot in STOPPED state.');
@@ -343,6 +350,59 @@ export class MasterOrchestrator {
 
     this.log('WARN', `Emergency flatten finished: live positions closed=${liveClosed}, live close failures=${liveFailed}, paper positions flattened=${paperClosed}.`);
     this.notify();
+    this.scheduleCloseRetry();
+  }
+
+  private clearCloseRetryTimer(): void {
+    if (this.closeRetryTimer) {
+      clearTimeout(this.closeRetryTimer);
+      this.closeRetryTimer = null;
+    }
+  }
+
+  private getPendingCloseRetries(): IPosition[] {
+    return globalPortfolio.getLivePositions().filter(p =>
+      p.closeFailed === true && (p.closeAttempts ?? 0) < this.closeRetryMaxAttempts
+    );
+  }
+
+  private scheduleCloseRetry(): void {
+    if (this.closeRetryTimer || this.closeRetryRunning) return;
+    if (!globalRiskEngine.getConfig().killSwitchActive) return;
+    if (this.getPendingCloseRetries().length === 0) return;
+    this.closeRetryTimer = setTimeout(() => {
+      this.closeRetryTimer = null;
+      void this.retryFailedLiveCloses();
+    }, Math.max(1, this.closeRetryDelayMs));
+    if (this.closeRetryTimer && typeof this.closeRetryTimer.unref === 'function') {
+      this.closeRetryTimer.unref();
+    }
+  }
+
+  /**
+   * Retries live position closes that failed during the kill switch. Each try
+   * marks the position again on failure; tries stop after closeRetryMaxAttempts
+   * or when the kill switch is released.
+   */
+  public async retryFailedLiveCloses(): Promise<void> {
+    if (this.closeRetryRunning) return;
+    if (!globalRiskEngine.getConfig().killSwitchActive) return;
+    const targets = this.getPendingCloseRetries();
+    if (targets.length === 0) return;
+    this.closeRetryRunning = true;
+    try {
+      const summary = await globalExecutionEngine.closeLivePositions(targets);
+      for (const f of summary.failed) {
+        this.log('ERROR', `[EMERGENCY_CLOSE_RETRY_FAILED] ${f.venue} ${f.symbol}${f.outcome ? `:${f.outcome}` : ''}: ${f.message}`);
+      }
+      this.log('WARN', `Emergency close retry finished: live positions closed=${summary.closed}, live close failures=${summary.failed.length}, remaining=${summary.remaining}.`);
+      this.notify();
+    } catch (err: any) {
+      this.log('ERROR', `Emergency close retry error: ${err?.message || String(err)}`);
+    } finally {
+      this.closeRetryRunning = false;
+      this.scheduleCloseRetry();
+    }
   }
 
   public log(level: 'INFO' | 'WARN' | 'ERROR', message: string) {

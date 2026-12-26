@@ -32,6 +32,10 @@ export interface IPosition {
   peakPrice?: number;
   peakPnlPct?: number;
   harvestTriggered?: boolean;
+  closeFailed?: boolean;
+  closeFailureReason?: string;
+  closeFailedAt?: number;
+  closeAttempts?: number;
 }
 
 export interface ITreasuryWithdrawalReceipt {

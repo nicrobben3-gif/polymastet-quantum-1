@@ -7,6 +7,7 @@ import { IOrder, IFill, OrderStatus, OrderType, ExecutionAlgorithm, PredictionOu
 import { SignalDirection } from '../types/signal';
 import { IMarketData, VenueId } from '../types/market';
 import { globalPortfolio } from '../portfolio/portfolioEngine';
+import type { IPosition } from '../types/portfolio';
 import { globalRiskEngine } from '../risk/riskEngine';
 import { globalVenueRegistry } from './adapters/venueRegistry';
 import { IVenueExecutionResult } from './adapters/types';
@@ -878,10 +879,15 @@ export class ExecutionEngine {
    * opposite direction for the full position size. A position is removed only
    * after the venue confirms the fill. Failed or unconfirmed closes stay open.
    */
-  public async closeLivePositions(): Promise<ICloseSummary> {
-    const positions = globalPortfolio.getLivePositions();
+  public async closeLivePositions(targets?: IPosition[]): Promise<ICloseSummary> {
+    const positions = targets ?? globalPortfolio.getLivePositions();
     const failed: ICloseFailure[] = [];
     let closed = 0;
+    // Marks the position as close failed and records why, so it stays open and retryable.
+    const failClose = (pos: IPosition, outcome: PredictionOutcome | undefined, message: string) => {
+      globalPortfolio.markLivePositionCloseFailed(pos.symbol, pos.venue, pos.outcome, message);
+      failed.push({ symbol: pos.symbol, venue: pos.venue, outcome, message });
+    };
 
     for (const pos of positions) {
       const size = Number(pos.size);
@@ -889,7 +895,7 @@ export class ExecutionEngine {
 
       const adapter = globalVenueRegistry.getAdapter(pos.venue);
       if (!adapter) {
-        failed.push({ symbol: pos.symbol, venue: pos.venue, outcome: pos.outcome, message: `No adapter registered for ${pos.venue}.` });
+        failClose(pos, pos.outcome, `No adapter registered for ${pos.venue}.`);
         continue;
       }
 
@@ -901,7 +907,7 @@ export class ExecutionEngine {
       const rawPrice = direction === 'SELL' ? (quote?.bid ?? pos.currentPrice) : (quote?.ask ?? pos.currentPrice);
       let price = Number(rawPrice);
       if (!Number.isFinite(price) || price <= 0) {
-        failed.push({ symbol: pos.symbol, venue: pos.venue, outcome, message: `No valid exit price (${rawPrice}).` });
+        failClose(pos, outcome, `No valid exit price (${rawPrice}).`);
         continue;
       }
       if (pos.venue === 'polymarket' || pos.venue === 'kalshi') {
@@ -959,12 +965,7 @@ export class ExecutionEngine {
         closeOrder.updatedAt = Date.now();
         this.notifyOrder(closeOrder);
         await globalDbPool.recordOrder(closeOrder);
-        failed.push({
-          symbol: pos.symbol,
-          venue: pos.venue,
-          outcome,
-          message: `[EXCHANGE_UNCONFIRMED] ${err?.message || String(err)}. Position kept open.`
-        });
+        failClose(pos, outcome, `[EXCHANGE_UNCONFIRMED] ${err?.message || String(err)}. Position kept open.`);
         continue;
       }
 
@@ -988,12 +989,7 @@ export class ExecutionEngine {
         closeOrder.updatedAt = Date.now();
         this.notifyOrder(closeOrder);
         await globalDbPool.recordOrder(closeOrder);
-        failed.push({
-          symbol: pos.symbol,
-          venue: pos.venue,
-          outcome,
-          message: venueRes.message || `Venue did not confirm a fill (${closeOrder.status}). Position kept open.`
-        });
+        failClose(pos, outcome, venueRes.message || `Venue did not confirm a fill (${closeOrder.status}). Position kept open.`);
         continue;
       }
 
@@ -1025,14 +1021,9 @@ export class ExecutionEngine {
       this.notifyFill(fill);
       await globalDbPool.recordOrder(closeOrder);
 
-      const stillOpen = globalPortfolio.getLivePositions().some(p => p.id === pos.id);
-      if (stillOpen) {
-        failed.push({
-          symbol: pos.symbol,
-          venue: pos.venue,
-          outcome,
-          message: `Only ${filledSize}/${size} closed; remaining position kept open.`
-        });
+      const remainingPos = globalPortfolio.getLivePositions().find(p => p.id === pos.id);
+      if (remainingPos) {
+        failClose(pos, outcome, `Only ${filledSize}/${size} closed; remaining position kept open.`);
       } else {
         closed++;
       }
