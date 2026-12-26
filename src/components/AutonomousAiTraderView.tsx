@@ -793,7 +793,7 @@ export const AutonomousAiTraderView: React.FC<Props> = ({
                     <tr key={pos.id} className="hover:bg-[#131924] transition-colors">
                       <td className="py-3 px-3">
                         <span className="font-semibold text-white block">{pos.symbol}</span>
-                        <span className="flex items-center gap-1.5 mt-0.5">
+                        <span className="flex flex-wrap items-center gap-1.5 mt-0.5">
                           <span className="text-[10px] text-[#64748b] uppercase">{pos.venue}</span>
                           {pos.venue === 'polymarket' && (
                             <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
@@ -802,6 +802,14 @@ export const AutonomousAiTraderView: React.FC<Props> = ({
                                 : 'bg-emerald-950/60 text-emerald-400 border-emerald-800/50'
                             }`}>
                               {pos.outcome === 'NO' ? 'NO' : 'YES'}
+                            </span>
+                          )}
+                          {pos.closeFailed && (
+                            <span
+                              className="shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded text-[9px] font-bold border bg-rose-950 text-rose-300 border-rose-700"
+                              title={pos.closeFailureReason || 'Emergency close failed. Retrying while the kill switch is active.'}
+                            >
+                              CLOSE FAILED{pos.closeAttempts ? ` (${pos.closeAttempts})` : ''}
                             </span>
                           )}
                         </span>

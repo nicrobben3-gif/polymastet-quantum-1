@@ -1047,7 +1047,7 @@ export default function App() {
                         <tr key={p.id} className="hover:bg-[#131924]/60 transition-colors">
                           <td className="py-2.5 px-4">
                             <span className="font-semibold text-white">{p.symbol}</span>
-                            <span className="flex items-center gap-1.5 mt-0.5">
+                            <span className="flex flex-wrap items-center gap-1.5 mt-0.5">
                               <span className="text-[10px] text-[#64748b] uppercase">{p.venue}</span>
                               {p.venue === 'polymarket' && (
                                 <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
@@ -1056,6 +1056,14 @@ export default function App() {
                                     : 'bg-emerald-950/60 text-emerald-400 border-emerald-800/50'
                                 }`}>
                                   {p.outcome === 'NO' ? 'NO' : 'YES'}
+                                </span>
+                              )}
+                              {p.closeFailed && (
+                                <span
+                                  className="shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded text-[9px] font-bold border bg-rose-950 text-rose-300 border-rose-700"
+                                  title={p.closeFailureReason || 'Emergency close failed. Retrying while the kill switch is active.'}
+                                >
+                                  CLOSE FAILED{p.closeAttempts ? ` (${p.closeAttempts})` : ''}
                                 </span>
                               )}
                             </span>
