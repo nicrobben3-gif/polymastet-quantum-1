@@ -17,6 +17,7 @@ import { ITradingSignal } from '../types/signal';
 import { IMarketData, IOrderBook } from '../types/market';
 import { IOrder, IFill } from '../types/execution';
 import { IRiskEvent } from '../types/risk';
+import { globalDbPool } from '../db/dbPool';
 
 export type BotLifecycleState = 'STOPPED' | 'INITIALIZING' | 'RUNNING' | 'PAUSED' | 'EMERGENCY_HALT';
 export type TradingMode = 'BACKTEST' | 'PAPER' | 'LIVE';
@@ -283,7 +284,12 @@ export class MasterOrchestrator {
     this.notify();
   }
 
-  public setKillSwitch(active: boolean): Promise<void> {
+  public setKillSwitch(active: boolean, source = 'system'): Promise<void> {
+    globalDbPool.recordOperatorAction(active ? 'KILL_SWITCH_ENGAGE' : 'KILL_SWITCH_RELEASE', source, {
+      active,
+      mode: this.mode,
+      previousState: this.state
+    });
     if (active) {
       this.state = 'EMERGENCY_HALT';
       globalRiskEngine.setKillSwitch(true);

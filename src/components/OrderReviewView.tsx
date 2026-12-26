@@ -68,7 +68,7 @@ export const OrderReviewView: React.FC = () => {
     try {
       const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/clear-manual-review`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': token },
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': token, 'X-Operator-Source': 'order_review_ui' },
         body: '{}'
       });
       const json = await res.json().catch(() => ({}));

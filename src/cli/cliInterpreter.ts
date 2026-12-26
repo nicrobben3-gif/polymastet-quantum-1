@@ -247,11 +247,11 @@ HARD RISK LIMITS:
 
       case 'killswitch':
         if (sub === 'on') {
-          globalOrchestrator.setKillSwitch(true);
+          globalOrchestrator.setKillSwitch(true, 'cli');
           return '[WARNING] EMERGENCY KILL SWITCH ENGAGED! Positions liquidated.';
         }
         if (sub === 'off') {
-          globalOrchestrator.setKillSwitch(false);
+          globalOrchestrator.setKillSwitch(false, 'cli');
           return '[SUCCESS] Kill switch disengaged.';
         }
         return 'Usage: killswitch <on|off>';

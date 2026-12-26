@@ -6,6 +6,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Send } from 'lucide-react';
 import { globalExecutionEngine } from '../execution/executionEngine';
+import { globalDbPool } from '../db/dbPool';
 import { getPolymarketToken, resolvePolymarketTokenId } from '../data/polymarketTokenMap';
 import { IMarketData, VenueId } from '../types/market';
 import { OrderType, PredictionOutcome } from '../types/execution';
@@ -132,6 +133,18 @@ export const OrderTicketForm: React.FC<Props> = ({ markets, selectedSymbol }) =>
         size: parsedSize,
         price: parsedPrice,
         strategyId: 'manual'
+      });
+      globalDbPool.recordOperatorAction('MANUAL_ORDER_SUBMIT', 'order_ticket_ui', {
+        orderId: res.orderId || null,
+        symbol: trimmedSymbol,
+        venue,
+        direction,
+        orderType,
+        outcome: isPolymarket ? outcome : null,
+        size: parsedSize,
+        price: parsedPrice,
+        success: res.success,
+        message: String(res.message || '').slice(0, 200)
       });
       setFeedback({
         success: res.success,

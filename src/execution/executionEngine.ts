@@ -632,7 +632,7 @@ export class ExecutionEngine {
   /**
    * Clears the manual review flag and pauses auto-reconciliation for the order.
    */
-  public async clearManualReview(orderId: string): Promise<{ success: boolean; code?: 'ORDER_NOT_FOUND' | 'NOT_FLAGGED'; message: string }> {
+  public async clearManualReview(orderId: string, source = 'api'): Promise<{ success: boolean; code?: 'ORDER_NOT_FOUND' | 'NOT_FLAGGED'; message: string }> {
     const order = this.orders.get(orderId);
     if (!order) {
       return { success: false, code: 'ORDER_NOT_FOUND', message: `Order ${orderId} was not found.` };
@@ -649,6 +649,12 @@ export class ExecutionEngine {
       reconciliationNote: clearedNote
     });
     globalLogger.info(`[ORDER_RECONCILIATION] Manual review flag cleared by operator: ${order.venue} ${order.symbol} order=${order.id}.`);
+    globalDbPool.recordOperatorAction('CLEAR_MANUAL_REVIEW', source, {
+      orderId,
+      venue: order.venue,
+      symbol: order.symbol,
+      reconciliationNote: clearedNote
+    });
     return { success: true, message: `Manual review flag cleared for order ${orderId}. Auto-reconciliation is stopped for this order.` };
   }
 

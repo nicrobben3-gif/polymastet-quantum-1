@@ -327,21 +327,53 @@ export class DatabasePoolManager {
     return JSON.parse(JSON.stringify(this.inMemoryLedger.livePortfolio));
   }
 
+  private pushAudit(entry: any): void {
+    this.inMemoryLedger.audit.unshift(entry);
+    if (this.inMemoryLedger.audit.length > 500) this.inMemoryLedger.audit.pop();
+  }
+
   public recordAudit(eventType: string, severity: 'INFO' | 'WARN' | 'ERROR', component: string, payload: any) {
-    const entry = {
+    this.pushAudit({
       id: `AUDIT_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       timestamp: new Date().toISOString(),
       eventType,
       severity,
       component,
       payload
-    };
-    this.inMemoryLedger.audit.unshift(entry);
-    if (this.inMemoryLedger.audit.length > 500) this.inMemoryLedger.audit.pop();
+    });
   }
 
   public getAuditTrail(limit = 100): any[] {
     return this.inMemoryLedger.audit.slice(0, limit);
+  }
+
+  /**
+   * Records an operator action with its time, source, and action name.
+   * The entry is kept in the audit list and saved to the ledger.
+   */
+  public recordOperatorAction(action: string, source: string, details: Record<string, any> = {}): boolean {
+    const cleanAction = String(action || '').trim().slice(0, 80) || 'UNKNOWN_ACTION';
+    const cleanSource = String(source || '').trim().slice(0, 80) || 'unknown';
+    const entry = {
+      id: `AUDIT_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: new Date().toISOString(),
+      source: cleanSource,
+      action: cleanAction,
+      eventType: 'OPERATOR_ACTION',
+      severity: 'INFO',
+      component: 'OperatorAudit',
+      payload: details
+    };
+    this.pushAudit(entry);
+    globalLogger.info(`[OPERATOR_AUDIT] source=${cleanSource} action=${cleanAction}`);
+    return this.flushToStorage();
+  }
+
+  public getOperatorAudit(limit = 100): any[] {
+    return this.inMemoryLedger.audit
+      .filter(entry => entry.eventType === 'OPERATOR_ACTION')
+      .slice(0, limit)
+      .map(entry => JSON.parse(JSON.stringify(entry)));
   }
 
   public getHealth(): {

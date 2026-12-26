@@ -2990,6 +2990,107 @@ export class ComprehensiveTestSuite {
       });
     }
 
+    // UNIT TEST 46: Operator Audit Trail for Clear Flag, Kill Switch, and Manual Order
+    {
+      const start = performance.now();
+      const prevToken = process.env.API_AUTH_TOKEN;
+      const stamp = Date.now();
+      const flaggedId = `ORD_AUDIT_CLEAR_${stamp}`;
+      const token = 'http-audit-secret';
+      let httpServer: any = null;
+      let passed = false;
+      let detail = '';
+
+      try {
+        globalDbPool.useTemporaryLedger();
+        const flaggedOrder: any = {
+          id: flaggedId,
+          symbol: `POLY:AUDIT_${stamp}`,
+          venue: 'polymarket',
+          status: 'PENDING',
+          unconfirmed: true,
+          requiresManualReview: true,
+          reconciliationNote: '[MANUAL_REVIEW] Audit test flag.'
+        };
+        await globalDbPool.recordOrder(flaggedOrder);
+        globalExecutionEngine.restoreOrdersFromLedger([flaggedOrder]);
+
+        const dynamicImport = new Function('specifier', 'return import(specifier)') as (specifier: string) => Promise<any>;
+        const { default: app } = await dynamicImport(`file://${encodeURI(process.cwd())}/server.ts`);
+        httpServer = app.listen(0, '127.0.0.1');
+        await new Promise<void>((resolve, reject) => {
+          httpServer.once('listening', () => resolve());
+          httpServer.once('error', reject);
+        });
+        const port = httpServer.address().port;
+        const base = `http://127.0.0.1:${port}`;
+        const post = async (path: string, body: any, source: string) => {
+          const res = await fetch(`${base}${path}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-API-Key': token,
+              'X-Operator-Source': source
+            },
+            body: JSON.stringify(body)
+          });
+          return { status: res.status, body: await res.json().catch(() => ({})) };
+        };
+
+        process.env.API_AUTH_TOKEN = token;
+        const killOn = await post('/api/kill-switch', { active: true }, 'audit-test-console');
+        const killOff = await post('/api/kill-switch', { active: false }, 'audit-test-console');
+        const manualOrder = await post('/api/orders', {
+          symbol: `POLY:AUDIT_MANUAL_${stamp}`,
+          venue: 'polymarket',
+          direction: 'BUY',
+          orderType: 'LIMIT',
+          size: 10,
+          price: 0.45
+        }, 'audit-test-console');
+        const clear = await post(`/api/orders/${encodeURIComponent(flaggedId)}/clear-manual-review`, {}, 'audit-test-review-ui');
+
+        const auditRes = await fetch(`${base}/api/operator-audit?limit=50`);
+        const entries = await auditRes.json();
+        const list: any[] = Array.isArray(entries) ? entries : [];
+        const hasEntry = (action: string, source: string) => list.some(e =>
+          e.action === action &&
+          e.source === source &&
+          typeof e.timestamp === 'string' && !Number.isNaN(Date.parse(e.timestamp))
+        );
+        const shapeOk = list.length > 0 && list.every(e =>
+          typeof e.timestamp === 'string' &&
+          typeof e.source === 'string' && e.source.length > 0 &&
+          typeof e.action === 'string' && e.action.length > 0
+        );
+        const persisted = globalDbPool.getOperatorAudit(50).some(e => e.action === 'KILL_SWITCH_ENGAGE');
+        const pass = killOn.status === 200 && killOff.status === 200 && clear.status === 200 &&
+          hasEntry('KILL_SWITCH_ENGAGE', 'audit-test-console') &&
+          hasEntry('KILL_SWITCH_RELEASE', 'audit-test-console') &&
+          hasEntry('MANUAL_ORDER_SUBMIT', 'audit-test-console') &&
+          hasEntry('CLEAR_MANUAL_REVIEW', 'audit-test-review-ui') &&
+          shapeOk && persisted;
+        passed = pass;
+        detail = `killOn=${killOn.status}, killOff=${killOff.status}, order=${manualOrder.status}, clear=${clear.status}, entries=${list.length}, shape=${shapeOk}, persisted=${persisted}`;
+      } catch (err: any) {
+        detail = `exception=${err?.message || String(err)}`;
+      } finally {
+        if (prevToken === undefined) delete process.env.API_AUTH_TOKEN;
+        else process.env.API_AUTH_TOKEN = prevToken;
+        if (httpServer) await new Promise<void>(resolve => httpServer.close(() => resolve()));
+      }
+
+      results.push({
+        category: 'Unit: Operator Audit Trail',
+        name: 'Operator Actions Record Time, Source, and Action',
+        passed,
+        durationMs: Number((performance.now() - start).toFixed(2)),
+        message: passed
+          ? 'Operator audit verified: clearing a manual review flag, engaging and releasing the kill switch, and submitting a manual order each wrote an entry with a time, a source, and an action, and the entries were returned by GET /api/operator-audit.'
+          : `Operator audit test failed (${detail}).`
+      });
+    }
+
     const passedCount = results.filter(r => r.passed).length;
     const failedCount = results.length - passedCount;
 

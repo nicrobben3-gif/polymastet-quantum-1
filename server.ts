@@ -67,6 +67,13 @@ function apiRateLimiter(maxRequests: number, windowMs: number) {
   };
 }
 
+// Where an operator action came from. Use the X-Operator-Source header or body.source, else "api".
+function getOperatorSource(req: Request): string {
+  const bodySource = req.body && typeof req.body.source === 'string' ? req.body.source : '';
+  const clean = String(req.header('x-operator-source') || bodySource || 'api').trim().slice(0, 64);
+  return clean || 'api';
+}
+
 // Server-side gate for sensitive POST endpoints. The browser login is not checked by the server.
 function requireApiToken(req: Request, res: Response, next: NextFunction) {
   const auth = checkApiRequestAuth(req);
@@ -179,9 +186,15 @@ app.get('/api/orders', (_req: Request, res: Response) => {
 });
 
 app.post('/api/orders/:id/clear-manual-review', apiRateLimiter(20, 10000), requireApiToken, async (req: Request, res: Response) => {
-  const result = await globalExecutionEngine.clearManualReview(req.params.id);
+  const result = await globalExecutionEngine.clearManualReview(req.params.id, getOperatorSource(req));
   if (result.success) return res.json(result);
   return res.status(result.code === 'ORDER_NOT_FOUND' ? 404 : 409).json(result);
+});
+
+app.get('/api/operator-audit', (req: Request, res: Response) => {
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 100;
+  res.json(globalDbPool.getOperatorAudit(limit));
 });
 
 app.get('/api/audit', (_req: Request, res: Response) => {
@@ -216,6 +229,7 @@ app.post('/api/orders', apiRateLimiter(20, 10000), requireApiToken, async (req: 
       parsedOutcome = normalizedOutcome;
     }
 
+    const operatorSource = getOperatorSource(req);
     const result = await globalExecutionEngine.submitOrder({
       symbol: symbol.trim(),
       venue: venue as any,
@@ -227,6 +241,19 @@ app.post('/api/orders', apiRateLimiter(20, 10000), requireApiToken, async (req: 
       stopPrice: stopPrice ? parseFloat(stopPrice) : undefined,
       takeProfitPrice: takeProfitPrice ? parseFloat(takeProfitPrice) : undefined,
       clientOrderId: clientOrderId ? String(clientOrderId).slice(0, 64) : undefined
+    });
+
+    globalDbPool.recordOperatorAction('MANUAL_ORDER_SUBMIT', operatorSource, {
+      orderId: result.orderId || null,
+      symbol: symbol.trim(),
+      venue,
+      direction,
+      orderType: orderType || 'MARKET',
+      outcome: parsedOutcome || null,
+      size: parsedSize,
+      price: price ? parseFloat(price) : null,
+      success: result.success,
+      message: String(result.message || '').slice(0, 200)
     });
 
     const status = result.success ? 200 : result.message.includes('[LIVE_TRADING_DISABLED]') ? 403 : 422;
@@ -242,7 +269,7 @@ app.post('/api/kill-switch', requireApiToken, async (req: Request, res: Response
   if (typeof active !== 'boolean') {
     return res.status(400).json({ success: false, message: 'Invalid payload: active must be boolean' });
   }
-  await globalOrchestrator.setKillSwitch(active);
+  await globalOrchestrator.setKillSwitch(active, getOperatorSource(req));
   globalTelegramNotifier.sendAlert({
     level: active ? 'CRITICAL' : 'INFO',
     title: active ? 'Kill Switch Activated via API' : 'Kill Switch Deactivated via API',

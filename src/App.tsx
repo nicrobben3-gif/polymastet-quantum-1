@@ -279,7 +279,7 @@ export default function App() {
       } else if (e.key.toLowerCase() === 'k') {
         e.preventDefault();
         const active = globalRiskEngine.getConfig().killSwitchActive;
-        globalOrchestrator.setKillSwitch(!active);
+        globalOrchestrator.setKillSwitch(!active, 'ui.shortcut');
         if (!active) globalSoundFX.playKillSwitch();
       }
     };
@@ -581,7 +581,7 @@ export default function App() {
           <button
             onClick={() => {
               const next = !riskConfig.killSwitchActive;
-              globalOrchestrator.setKillSwitch(next);
+              globalOrchestrator.setKillSwitch(next, 'ui.header_button');
               if (next) globalSoundFX.playKillSwitch();
             }}
             title={riskConfig.killSwitchActive ? 'Kill switch engaged' : 'Engage kill switch'}

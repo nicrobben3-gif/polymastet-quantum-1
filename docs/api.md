@@ -7,7 +7,9 @@ Sensitive POST endpoints (`POST /api/orders`, `POST /api/orders/:id/clear-manual
 ### System & Health
 - `GET /api/health` - System health, database connection, exchange ping status.
 - `GET /api/status` - Current execution mode (`BACKTEST` | `PAPER` | `LIVE`), active strategies, circuit breaker status.
-- `POST /api/kill-switch` - Emergency kill switch toggle (`{ "action": "PAUSE" | "CANCEL" | "FLATTEN" }`).
+- `POST /api/kill-switch` - Emergency kill switch toggle (`{ "active": true | false }`). The action is written to the operator audit trail.
+- `GET /api/operator-audit` - Recent operator actions, newest first. Each entry has a time (`timestamp`), a `source`, and an `action` (`CLEAR_MANUAL_REVIEW`, `RECORD_ORDER_OUTCOME`, `KILL_SWITCH_ENGAGE`, `KILL_SWITCH_RELEASE`, `MANUAL_ORDER_SUBMIT`). Use `?limit=` to set the count (default 100, max 500).
+  Operator actions record the source from the `X-Operator-Source` request header or `body.source`; the default source is `api`.
 
 ### Portfolio & Positions
 - `GET /api/portfolio` - Portfolio equity, margin, cash balance, unrealized/realized P&L.

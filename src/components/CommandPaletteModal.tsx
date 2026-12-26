@@ -88,7 +88,7 @@ export const CommandPaletteModal: React.FC<Props> = ({
       badge: riskConfig.killSwitchActive ? 'ACTIVE' : 'READY',
       badgeColor: 'text-rose-400 bg-rose-950',
       run: () => {
-        globalOrchestrator.setKillSwitch(!riskConfig.killSwitchActive);
+        globalOrchestrator.setKillSwitch(!riskConfig.killSwitchActive, 'ui.command_palette');
         if (!riskConfig.killSwitchActive) globalSoundFX.playKillSwitch();
         onClose();
       }
